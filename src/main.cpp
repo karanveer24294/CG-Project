@@ -1,516 +1,823 @@
-/******************************************************************************
- *                                                                            *
- *  Copyright (c) 2025 Ojaswa Sharma. All rights reserved.                    *
- *                                                                            *
- *  Author: Ojaswa Sharma                                                     *
- *  E-mail: ojaswa@iiitd.ac.in                                                *
- *                                                                            *
- *  This code is provided solely for the purpose of the CSE 333/533 course    *
- *  at IIIT Delhi. Unauthorized reproduction, distribution, or disclosure     *
- *  of this code, in whole or in part, without the prior written consent of   *
- *  the author is strictly prohibited.                                        *
- *                                                                            *
- *  This code is provided "as is", without warranty of any kind, express      *
- *  or implied, including but not limited to the warranties of                *
- *  merchantability, fitness for a particular purpose, and noninfringement.   *
- *                                                                            *
- ******************************************************************************/
+// -----------------------------------------------------------------------------
+// Procedural Noise and Textures -- CG_04, Team 11.
+//
+// Interactive OpenGL demo and experiment harness for Perlin's "An Image
+// Synthesizer" project.  Press 1..4 to switch demos:
+//   1  material gallery (marble, wood, clouds, stone, brick + bump)
+//   2  fBm terrain (displaced grid, finite-difference normals, height/slope colour)
+//   3  noise lab (raw noise, fBm, turbulence, domain warping, derivatives)
+//   4  bump mapping and animation showcase
+// -----------------------------------------------------------------------------
 
-// Assignment 02: Trandformations, viewing and projection
-
-#include "imgui.h"
+#include "experiment.h"
+#include "mesh.h"
 #include "utils.h"
+
 #include <GLFW/glfw3.h>
-#include <glm/ext/matrix_clip_space.hpp>
-#include <glm/ext/matrix_float4x4.hpp>
-#include <glm/ext/quaternion_geometric.hpp>
-#include <glm/ext/vector_float3.hpp>
-#include <glm/ext/vector_float4.hpp>
-#include <glm/geometric.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
-#define SPIRAL_R 25.0
-#define SPIRAL_H 25.0
-#define SPIRAL_K 8
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
 
-int width = 640, height = 640;
-bool showSpiral = false;
-float spiralTheta = 0.0; // spiral theta parameter for camera animation
-float spiralDeltaTheta =
-    0.25 * M_PI / 180.0;         // Increment by 0.25 degree in every update
-float updateInterval = 0.01667f; // Update animation every 16.67 ms = 60 fps
-bool isOrthographic = false;
-float orthoFactor = 16.0;
-bool isq1 = true;
-bool isPaused = false;
-glm::vec3 camPos; // Camera position
+namespace {
 
-void createAxes(unsigned int &, unsigned int &);
-void spiral(const float &theta, float &x, float &y, float &z);
-unsigned int createSpiral(unsigned int &, unsigned int &);
-void createCube(unsigned int &, unsigned int &);
-void setupModelTransformation(unsigned int &);
-void setupViewTransformation(unsigned int &, float);
-void setupProjectionTransformation(unsigned int &, int, int);
+constexpr float kPi = 3.14159265358979323846f;
 
-int main(int, char **) {
-  // Setup window
-  GLFWwindow *window = setupWindow(width, height);
-  ImGuiIO &io = ImGui::GetIO(); // Create IO object
+// -----------------------------------------------------------------------------
+// Application state
+// -----------------------------------------------------------------------------
+struct AppState {
+    int demo = 0;                 // 0 gallery, 1 terrain, 2 lab, 3 bump
+    bool animate = true;
+    float time = 0.0f;
 
-  // ImVec4 clearColor = ImVec4(0.62890625f, 0.62890625f, 0.953125f, 1.0f);
-  // ImVec4 clearColor = ImVec4(1.0f, 1.0f, 1.0f, 1.00f);
-  ImVec4 clearColor = ImVec4(0.2f, 0.2f, 0.2f, 1.00f);
+    int noiseType = 1;            // 0 value, 1 Perlin, 2 simplex
+    int fadeMode = 0;             // 0 quintic, 1 cubic
+    int octaves = 6;
+    float persistence = 0.5f;
+    float lacunarity = 2.0f;
+    float frequency = 3.5f;
+    float warpStrength = 0.0f;
 
-  unsigned int shaderProgram =
-      createProgram("./shaders/vshader.vert", "./shaders/fshader.frag");
-  glUseProgram(shaderProgram);
+    int material = 3;             // used by the bump demo
+    bool bumpEnabled = true;
+    float bumpStrength = 0.22f;
+    bool debugNormals = false;
 
-  unsigned int axes_VAO, spiral_VAO, cube_VAO;
+    float ambient = 0.22f;
+    float shininess = 48.0f;
 
-  setupModelTransformation(shaderProgram);
-  setupProjectionTransformation(shaderProgram, width, height);
+    float terrainHeight = 3.2f;
+    float waterLevel = 0.28f;
+    float terrainSize = 24.0f;
 
-  createAxes(shaderProgram, axes_VAO);
-  unsigned int n_spiralVertices = createSpiral(shaderProgram, spiral_VAO);
-  createCube(shaderProgram, cube_VAO);
+    int labMode = 1;              // 0 raw, 1 fBm, 2 turbulence, 3 warp, 4 gradient, 5 colour
+    float viewScale = 2.0f;
+    bool rotateObjects = true;
 
-  static float timeAccumulator = 0.0f;
+    bool screenshotRequested = false;
+};
 
-  while (!glfwWindowShouldClose(window)) {
-    glfwPollEvents();
+struct OrbitCamera {
+    float yaw = 35.0f;
+    float pitch = 14.0f;
+    float distance = 9.0f;
+    glm::vec3 target = glm::vec3(0.0f);
 
-    // Start the Dear ImGui frame
-    ImGui_ImplOpenGL3_NewFrame();
-    ImGui_ImplGlfw_NewFrame();
-    ImGui::NewFrame();
-
-    glUseProgram(shaderProgram);
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_S))
-      showSpiral = !showSpiral;
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_O)) {
-      isOrthographic = true;
-      setupProjectionTransformation(shaderProgram, width, height);
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_P)) {
-      isOrthographic = false;
-      setupProjectionTransformation(shaderProgram, width, height);
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_1)) {
-      isq1 = true;
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_2)) {
-      isq1 = false;
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_SPACE)) {
-      isPaused = !isPaused;
-      if (!isPaused) {
-        timeAccumulator = 0;
-      }
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_LEFT) &&
-        isPaused) {
-      spiralTheta -= spiralDeltaTheta * 0.5;
-      setupViewTransformation(shaderProgram, spiralTheta);
-    }
-    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_RIGHT) &&
-        isPaused) {
-      spiralTheta += spiralDeltaTheta * 0.5;
-      setupViewTransformation(shaderProgram, spiralTheta);
+    glm::vec3 position() const {
+        float yawRad = glm::radians(yaw);
+        float pitchRad = glm::radians(pitch);
+        float cp = std::cos(pitchRad);
+        return target + distance * glm::vec3(cp * std::cos(yawRad),
+                                             std::sin(pitchRad),
+                                             cp * std::sin(yawRad));
     }
 
-    // Update spiral theta variable based on time
-    float dt = ImGui::GetIO().DeltaTime;
-    timeAccumulator += dt;
-    if ((timeAccumulator >= updateInterval) && (!isPaused)) {
-      timeAccumulator -= updateInterval;
-      spiralTheta += spiralDeltaTheta;
-      if (spiralTheta >= 2.0 * M_PI)
-        spiralTheta -= 2.0 * M_PI;
-      setupViewTransformation(shaderProgram, spiralTheta);
+    glm::mat4 view() const {
+        return glm::lookAt(position(), target, glm::vec3(0.0f, 1.0f, 0.0f));
     }
 
-    glUniform1f(glGetUniformLocation(shaderProgram, "time"), ImGui::GetTime());
-
-    // ImGui UI
-    {
-      static float f = 0.0f;
-      static int counter = 0;
-
-      ImGui::Begin("Information", NULL, ImGuiWindowFlags_AlwaysAutoResize);
-      ImGui::Text("%.3f ms/frame (%.1f FPS)",
-                  1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
-      ImGui::Text("Spiral is %s. Press S key to toggle",
-                  showSpiral ? "displayed" : "not displayed");
-      ImGui::Text("View is %s. Press O/P key to toggle",
-                  isOrthographic ? "Orthographic" : "Perspective");
-      ImGui::Text("Camera is %s. Press 1/2 key to toggle", isq1 ? "Q1" : "Q2");
-      ImGui::End();
+    glm::mat4 projection(float aspect) const {
+        return glm::perspective(glm::radians(45.0f), aspect, 0.05f, 250.0f);
     }
 
-    // Rendering
-    ImGui::Render();
-    int display_w, display_h;
-    glfwGetFramebufferSize(window, &display_w, &display_h);
-    glViewport(0, 0, display_w, display_h);
-    glClearColor(clearColor.x, clearColor.y, clearColor.z, clearColor.w);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    glBindVertexArray(axes_VAO);
-    glDrawArrays(GL_LINES, 0, 6);
-
-    if (showSpiral) {
-      glBindVertexArray(spiral_VAO);
-      glDrawArrays(GL_LINE_STRIP, 0, n_spiralVertices);
+    void resetForDemo(int demo) {
+        if (demo == 0) {
+            yaw = 35.0f; pitch = 14.0f; distance = 9.2f;
+            target = glm::vec3(0.0f, 0.0f, 0.0f);
+        } else if (demo == 1) {
+            yaw = 42.0f; pitch = 24.0f; distance = 31.0f;
+            target = glm::vec3(0.0f, 1.1f, 0.0f);
+        } else if (demo == 2) {
+            yaw = 0.0f; pitch = 0.0f; distance = 1.0f;
+            target = glm::vec3(0.0f);
+        } else {
+            yaw = 28.0f; pitch = 12.0f; distance = 6.4f;
+            target = glm::vec3(0.0f, 0.0f, 0.0f);
+        }
     }
 
-    glBindVertexArray(cube_VAO);
-    glDrawArrays(GL_TRIANGLES, 0, 6 * 2 * 3);
+    void update(const ImGuiIO& io, bool mouseAvailable) {
+        if (!mouseAvailable || ImGui::GetIO().WantCaptureMouse) return;
 
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            yaw += io.MouseDelta.x * 0.35f;
+            pitch -= io.MouseDelta.y * 0.35f;
+            pitch = std::clamp(pitch, -85.0f, 85.0f);
+        }
 
-    glfwSwapBuffers(window);
-  }
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+            glm::vec3 forward = glm::normalize(target - position());
+            glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0, 1, 0)));
+            glm::vec3 up = glm::normalize(glm::cross(right, forward));
+            float scale = distance * 0.0018f;
+            target += (-io.MouseDelta.x * scale) * right;
+            target += (io.MouseDelta.y * scale) * up;
+        }
 
-  // Cleanup
-  cleanup(window);
+        if (io.MouseWheel != 0.0f) {
+            distance *= std::exp(-io.MouseWheel * 0.12f);
+            distance = std::clamp(distance, 1.5f, 120.0f);
+        }
+    }
+};
 
-  return 0;
+// -----------------------------------------------------------------------------
+// Small uniform helpers
+// -----------------------------------------------------------------------------
+void setInt(GLuint program, const char* name, int value) {
+    glUniform1i(glGetUniformLocation(program, name), value);
 }
 
-void createAxes(unsigned int &program, unsigned int &axes_VAO) {
-  glUseProgram(program);
-
-  // Bind shader variables
-  int vVertex_attrib = glGetAttribLocation(program, "vVertex");
-  if (vVertex_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vVertex\n");
-    exit(0);
-  }
-  int vColor_attrib = glGetAttribLocation(program, "vColor");
-  if (vColor_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vColor\n");
-    exit(0);
-  }
-  // Axes data
-  GLfloat axes_vertices[] = {100, 0,    0, -100, 0, 0,   0, 100, 0,
-                             0,   -100, 0, 0,    0, 100, 0, 0,   -100};
-  GLfloat axes_colors[] = {
-      1, 0, 0, 1, 0, 0, 0, 1, 0,
-      0, 1, 0, 0, 0, 1, 0, 0, 1}; // (Red - X, Green - Y, Blue - Z)
-  int nVertices = 6;              //(3 axes) * (2 vertices each)
-
-  // Generate VAO object
-  glGenVertexArrays(1, &axes_VAO);
-  glBindVertexArray(axes_VAO);
-
-  // Create VBOs for the VAO
-  GLuint vertex_VBO, color_VBO;
-  glGenBuffers(1, &vertex_VBO);
-  glGenBuffers(1, &color_VBO);
-
-  // Bind and set vertex data
-  glBindBuffer(GL_ARRAY_BUFFER, vertex_VBO);
-  glBufferData(GL_ARRAY_BUFFER, sizeof(axes_vertices), axes_vertices,
-               GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vVertex_attrib);
-  glVertexAttribPointer(vVertex_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-
-  // Bind and set color data
-  glBindBuffer(GL_ARRAY_BUFFER, color_VBO);
-  glBufferData(GL_ARRAY_BUFFER, sizeof(axes_colors), axes_colors,
-               GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vColor_attrib);
-  glVertexAttribPointer(vColor_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glBindVertexArray(
-      0); // Unbind the VAO to disable changes outside this function.
+void setFloat(GLuint program, const char* name, float value) {
+    glUniform1f(glGetUniformLocation(program, name), value);
 }
 
-// Evaluate the periodic spiral at a given theta (in radians) parameter value
-// Spiral Eqn.:
-// x(\theta) &= \sqrt{R^2 + 4h^2\cos(\theta)}\, \cos{(k\theta)}\\
-// y(\theta) &= h\cos{(\theta)}
-// z(\theta) &= \sqrt{R^2 + 4h^2\cos(\theta)}\, \sin{(k\theta)}\\
-// where \theta\in[0, 2\pi]
-void spiral(const float &theta, float &x, float &y, float &z) {
-  y = SPIRAL_H * cosf(theta);
-  float rad = sqrtf(SPIRAL_R * SPIRAL_R + 4.0 * y * y);
-  x = rad * cosf(SPIRAL_K * theta);
-  z = rad * sinf(SPIRAL_K * theta);
+void setVec3(GLuint program, const char* name, const glm::vec3& value) {
+    glUniform3fv(glGetUniformLocation(program, name), 1, glm::value_ptr(value));
 }
 
-void spiral_derivative(const float &theta, float &dx, float &dy, float &dz) {
-  float st = sinf(theta);
-  float ct = cosf(theta);
-  float y = SPIRAL_H * ct;
-
-  dy = -SPIRAL_H * st;
-  float rad = sqrtf(SPIRAL_R * SPIRAL_R + 4.0f * y * y);
-  float drad = (4.0f * y * dy) / rad;
-  float kt = SPIRAL_K * theta;
-  float ckt = cosf(kt);
-  float skt = sinf(kt);
-  float x = rad * ckt;
-  float z = rad * skt;
-
-  dx = drad * ckt - SPIRAL_K * z;
-  dz = drad * skt + SPIRAL_K * x;
+void setMat4(GLuint program, const char* name, const glm::mat4& value) {
+    glUniformMatrix4fv(glGetUniformLocation(program, name), 1, GL_FALSE,
+                       glm::value_ptr(value));
 }
 
-unsigned int createSpiral(unsigned int &program, unsigned int &spiral_VAO) {
-  glUseProgram(program);
-
-  // Bind shader variables
-  int vVertex_attrib = glGetAttribLocation(program, "vVertex");
-  if (vVertex_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vVertex\n");
-    exit(0);
-  }
-  int vColor_attrib = glGetAttribLocation(program, "vColor");
-  if (vColor_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vColor\n");
-    exit(0);
-  }
-
-  unsigned int nVertices = SPIRAL_K * 180;
-
-  GLfloat *spiral_vertices = new GLfloat[nVertices * 3];
-  float theta, x, y, z;
-  for (unsigned int i = 0; i < nVertices; i++) {
-    theta = (float)i / (nVertices - 1) * 2.0 * M_PI;
-    spiral(theta, x, y, z);
-    spiral_vertices[i * 3] = x;
-    spiral_vertices[i * 3 + 1] = y;
-    spiral_vertices[i * 3 + 2] = z;
-  }
-
-  GLfloat *spiral_colors =
-      new GLfloat[nVertices * 3]; // Add some fun color variation to our spiral
-  for (int i = 0; i < nVertices; i++) {
-    float t = (float)i / (nVertices - 1);
-    spiral_colors[i * 3] = t;                                           // Red
-    spiral_colors[i * 3 + 1] = (t < 0.5) ? (2.0 * t) : (2.0 - 2.0 * t); // Green
-    spiral_colors[i * 3 + 2] = 1.0 - t;                                 // Blue
-  }
-
-  // Generate VAO object
-  glGenVertexArrays(1, &spiral_VAO);
-  glBindVertexArray(spiral_VAO);
-
-  // Create VBOs for the VAO
-  GLuint vertex_VBO, color_VBO;
-  glGenBuffers(1, &vertex_VBO);
-  glGenBuffers(1, &color_VBO);
-
-  // Bind and set vertex data
-  glBindBuffer(GL_ARRAY_BUFFER, vertex_VBO);
-  glBufferData(GL_ARRAY_BUFFER, nVertices * 3 * sizeof(GLfloat),
-               spiral_vertices, GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vVertex_attrib);
-  glVertexAttribPointer(vVertex_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-
-  // Bind and set color data
-  glBindBuffer(GL_ARRAY_BUFFER, color_VBO);
-  glBufferData(GL_ARRAY_BUFFER, nVertices * 3 * sizeof(GLfloat), spiral_colors,
-               GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vColor_attrib);
-  glVertexAttribPointer(vColor_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glBindVertexArray(
-      0); // Unbind the VAO to disable changes outside this function.
-
-  return nVertices;
+void setNoiseUniforms(GLuint program, const AppState& state, float time) {
+    setInt(program, "uNoiseType", state.noiseType);
+    setInt(program, "uFadeMode", state.fadeMode);
+    setInt(program, "uOctaves", state.octaves);
+    setFloat(program, "uPersistence", state.persistence);
+    setFloat(program, "uLacunarity", state.lacunarity);
+    setFloat(program, "uFrequency", state.frequency);
+    setFloat(program, "uWarpStrength", state.warpStrength);
+    setFloat(program, "uTime", time);
+    setInt(program, "uAnimate", state.animate ? 1 : 0);
 }
 
-void createCube(unsigned int &program, unsigned int &cube_VAO) {
-  glUseProgram(program);
+void setLightingUniforms(GLuint program, const AppState& state,
+                         const OrbitCamera& camera) {
+    setVec3(program, "uCameraPos", camera.position());
+    setVec3(program, "uLightDir", glm::normalize(glm::vec3(0.45f, -1.0f, -0.55f)));
+    setVec3(program, "uLightColor", glm::vec3(1.00f, 0.98f, 0.93f));
+    setVec3(program, "uAmbientColor", glm::vec3(state.ambient));
+    setFloat(program, "uShininess", state.shininess);
+}
 
-  // Bind shader variables
-  int vVertex_attrib = glGetAttribLocation(program, "vVertex");
-  if (vVertex_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vVertex\n");
-    exit(0);
-  }
-  int vColor_attrib = glGetAttribLocation(program, "vColor");
-  if (vColor_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vColor\n");
-    exit(0);
-  }
-  int vUV_attrib = glGetAttribLocation(program, "vUV");
-  if (vUV_attrib == -1) {
-    fprintf(stderr, "Could not bind location: vUV\n");
-    exit(0);
-  }
+void setSceneUniforms(GLuint program, const AppState& state,
+                      const OrbitCamera& camera, float time,
+                      const glm::mat4& view, const glm::mat4& projection) {
+    setMat4(program, "uView", view);
+    setMat4(program, "uProjection", projection);
+    setNoiseUniforms(program, state, time);
+    setLightingUniforms(program, state, camera);
+    setInt(program, "uBumpEnabled", state.bumpEnabled ? 1 : 0);
+    setFloat(program, "uBumpStrength", state.bumpStrength);
+    setInt(program, "uDebugNormals", state.debugNormals ? 1 : 0);
+}
 
-  // Cube data
-  float len = 5.0;
-  GLfloat cube_vertices[] = {len,  len,  len,  -len, len,  len,
-                             -len, -len, len,  len,  -len, len, // Front
-                             len,  len,  -len, -len, len,  -len,
-                             -len, -len, -len, len,  -len, -len}; // Back
-  GLushort cube_indices[] = {0, 2, 3, 0, 1, 2,                    // Front
-                             4, 7, 6, 4, 6, 5,                    // Back
-                             5, 2, 1, 5, 6, 2,                    // Left
-                             4, 3, 7, 4, 0, 3,                    // Right
-                             1, 0, 4, 1, 4, 5,                    // Top
-                             2, 7, 3, 2, 6, 7};                   // Bottom
-  GLfloat cube_colors[] = {1, 0, 0, 0, 1, 0, 0, 0, 1,
-                           1, 1, 0, 0, 1, 1, 1, 0, 1}; // Unique face colors
+void setTerrainUniforms(GLuint program, const AppState& state,
+                        const OrbitCamera& camera, float time,
+                        const glm::mat4& view, const glm::mat4& projection) {
+    setMat4(program, "uView", view);
+    setMat4(program, "uProjection", projection);
+    setMat4(program, "uModel", glm::mat4(1.0f));
+    setNoiseUniforms(program, state, time);
+    setLightingUniforms(program, state, camera);
+    setFloat(program, "uTerrainHeight", state.terrainHeight);
+    setFloat(program, "uTerrainSize", state.terrainSize);
+    setFloat(program, "uWaterLevel", state.waterLevel);
+    setVec3(program, "uSkyColor", glm::vec3(0.55f, 0.68f, 0.82f));
+}
 
-  // Generate VAO object
-  glGenVertexArrays(1, &cube_VAO);
-  glBindVertexArray(cube_VAO);
+// -----------------------------------------------------------------------------
+// Demo rendering
+// -----------------------------------------------------------------------------
+void drawObject(GLuint program, const Mesh& mesh, const glm::mat4& model,
+                int material) {
+    setMat4(program, "uModel", model);
+    setInt(program, "uMaterial", material);
+    mesh.draw();
+}
 
-  // Create VBOs for the VAO
-  // Position information (data + format)
-  int nVertices =
-      6 * 2 * 3; //(6 faces) * (2 triangles each) * (3 vertices each)
-  GLfloat *expanded_vertices = new GLfloat[nVertices * 3];
-  for (int i = 0; i < nVertices; i++) {
-    expanded_vertices[i * 3] = cube_vertices[cube_indices[i] * 3];
-    expanded_vertices[i * 3 + 1] = cube_vertices[cube_indices[i] * 3 + 1];
-    expanded_vertices[i * 3 + 2] = cube_vertices[cube_indices[i] * 3 + 2];
-  }
-  GLuint vertex_VBO;
-  glGenBuffers(1, &vertex_VBO);
-  glBindBuffer(GL_ARRAY_BUFFER, vertex_VBO);
-  glBufferData(GL_ARRAY_BUFFER, nVertices * 3 * sizeof(GLfloat),
-               expanded_vertices, GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vVertex_attrib);
-  glVertexAttribPointer(vVertex_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-  delete[] expanded_vertices;
+void renderGallery(GLuint program, const Mesh& sphere, const Mesh& cube,
+                   const Mesh& plane, const AppState& state, float time,
+                   const OrbitCamera& camera, float aspect) {
+    glEnable(GL_DEPTH_TEST);
+    glm::mat4 view = camera.view();
+    glm::mat4 projection = camera.projection(aspect);
+    setSceneUniforms(program, state, camera, time, view, projection);
 
-  // Color - one for each face
-  GLfloat *expanded_colors = new GLfloat[nVertices * 3];
-  for (int i = 0; i < nVertices; i++) {
-    int color_index = i / 6;
-    expanded_colors[i * 3] = cube_colors[color_index * 3];
-    expanded_colors[i * 3 + 1] = cube_colors[color_index * 3 + 1];
-    expanded_colors[i * 3 + 2] = cube_colors[color_index * 3 + 2];
-  }
-  GLuint color_VBO;
-  glGenBuffers(1, &color_VBO);
-  glBindBuffer(GL_ARRAY_BUFFER, color_VBO);
-  glBufferData(GL_ARRAY_BUFFER, nVertices * 3 * sizeof(GLfloat),
-               expanded_colors, GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vColor_attrib);
-  glVertexAttribPointer(vColor_attrib, 3, GL_FLOAT, GL_FALSE, 0, 0);
-  delete[] expanded_colors;
+    // Ground.
+    glDisable(GL_CULL_FACE);
+    drawObject(program, plane,
+               glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -1.42f, 0.0f)),
+               5);
 
-  // UV - one [0, 1] quad per face
-  GLfloat *expanded_uvs = new GLfloat[nVertices * 2];
-  for (int i = 0; i < nVertices; i++) {
-    int face = i / 6;
-    int vertex_index = cube_indices[i];
-    float x = cube_vertices[vertex_index * 3];
-    float y = cube_vertices[vertex_index * 3 + 1];
-    float z = cube_vertices[vertex_index * 3 + 2];
-    float u, v;
-    if (face < 2) { // Front / Back
-      u = (x + len) / (2.0f * len);
-      v = (y + len) / (2.0f * len);
-    } else if (face < 4) { // Left / Right
-      u = (z + len) / (2.0f * len);
-      v = (y + len) / (2.0f * len);
-    } else { // Top / Bottom
-      u = (x + len) / (2.0f * len);
-      v = (z + len) / (2.0f * len);
+    // Brick backdrop, using the ported brick_texture() material.  The plane
+    // is rotated upright and scaled non-uniformly to form a wall.
+    glm::mat4 wallModel = glm::translate(glm::mat4(1.0f),
+                                         glm::vec3(0.0f, 0.65f, -4.2f));
+    wallModel = glm::rotate(wallModel, glm::radians(90.0f),
+                            glm::vec3(1.0f, 0.0f, 0.0f));
+    wallModel = glm::scale(wallModel, glm::vec3(0.28f, 1.0f, 0.14f));
+    drawObject(program, plane, wallModel, 6);
+
+    // Three material spheres: marble, wood, clouds.
+    const int materials[3] = {0, 1, 2};
+    const float xs[3] = {-2.9f, 0.0f, 2.9f};
+    for (int i = 0; i < 3; ++i) {
+        glm::mat4 model = glm::translate(glm::mat4(1.0f),
+                                         glm::vec3(xs[i], 0.0f, 0.0f));
+        if (state.rotateObjects && i == 2) {
+            model = glm::rotate(model, time * 0.16f, glm::vec3(0.0f, 1.0f, 0.0f));
+        }
+        model = glm::scale(model, glm::vec3(1.30f));
+        drawObject(program, sphere, model, materials[i]);
     }
-    expanded_uvs[i * 2] = u;
-    expanded_uvs[i * 2 + 1] = v;
-  }
-  GLuint uv_VBO;
-  glGenBuffers(1, &uv_VBO);
-  glBindBuffer(GL_ARRAY_BUFFER, uv_VBO);
-  glBufferData(GL_ARRAY_BUFFER, nVertices * 2 * sizeof(GLfloat), expanded_uvs,
-               GL_STATIC_DRAW);
-  glEnableVertexAttribArray(vUV_attrib);
-  glVertexAttribPointer(vUV_attrib, 2, GL_FLOAT, GL_FALSE, 0, 0);
-  delete[] expanded_uvs;
 
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glBindVertexArray(
-      0); // Unbind the VAO to disable changes outside this function.
+    // A stone cube with strong bump relief.
+    glm::mat4 cubeModel = glm::translate(glm::mat4(1.0f),
+                                         glm::vec3(0.0f, -0.82f, 2.15f));
+    cubeModel = glm::rotate(cubeModel, glm::radians(22.0f),
+                            glm::vec3(0.0f, 1.0f, 0.0f));
+    cubeModel = glm::rotate(cubeModel, glm::radians(-9.0f),
+                            glm::vec3(1.0f, 0.0f, 0.0f));
+    cubeModel = glm::scale(cubeModel, glm::vec3(0.60f));
+    drawObject(program, cube, cubeModel, 3);
 }
 
-void setupModelTransformation(unsigned int &program) {
-  // Modelling transformations (Model -> World coordinates)
-  glm::mat4 model = glm::translate(
-      glm::mat4(1.0f),
-      glm::vec3(0.0, 0.0, 0.0)); // Model coordinates are the world coordinates
+void renderBumpDemo(GLuint program, const Mesh& sphere, const Mesh& plane,
+                    const AppState& state, float time,
+                    const OrbitCamera& camera, float aspect) {
+    glEnable(GL_DEPTH_TEST);
+    glm::mat4 view = camera.view();
+    glm::mat4 projection = camera.projection(aspect);
+    setSceneUniforms(program, state, camera, time, view, projection);
 
-  // Pass on the modelling matrix to the vertex shader
-  glUseProgram(program);
-  int vModel_uniform = glGetUniformLocation(program, "vModel");
-  if (vModel_uniform == -1) {
-    fprintf(stderr, "Could not bind location: vModel\n");
-    exit(0);
-  }
-  glUniformMatrix4fv(vModel_uniform, 1, GL_FALSE, glm::value_ptr(model));
+    drawObject(program, plane,
+               glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -1.75f, 0.0f)),
+               5);
+
+    glm::mat4 model = glm::mat4(1.0f);
+    if (state.rotateObjects) {
+        model = glm::rotate(model, time * 0.10f, glm::vec3(0.0f, 1.0f, 0.0f));
+    }
+    model = glm::scale(model, glm::vec3(1.62f));
+    drawObject(program, sphere, model, state.material);
 }
 
-void setupViewTransformation(unsigned int &program, float spiral_theta) {
-  // Default value of camera position
-  camPos.x = 100.0;
-  camPos.y = 100.0;
-  camPos.z = 100.0;
-  spiral(spiral_theta, camPos.x, camPos.y, camPos.z);
-  // Viewing transformations (World -> Camera coordinates
-  glm::mat4 view;
-  if (!isq1) {
-    float dx, dy, dz;
-    spiral_derivative(spiral_theta, dx, dy, dz);
-    auto updir = glm::cross(-camPos, glm::vec3(dx, dy, dz));
-    if (glm::dot(updir, glm::vec3(0, 1, 0)) < 0)
-      updir = -updir;
-    view = glm::lookAt(camPos, glm::vec3(0.0, 0.0, 0.0), updir);
-  } else {
-    view =
-        glm::lookAt(camPos, glm::vec3(0.0, 0.0, 0.0), glm::vec3(0.0, 1.0, 0.0));
-  }
-  // exploring the default lookAt to see if there is something we can exploit
-  // for (int i = 0; i < 4; i++) {
-  //   for (int j = 0; j < 4; j++) {
-  //     std::cout << view[i][j] << " ";
-  //   }
-  //   std::cout << std::endl;
-  // }
-
-  // Pass-on the viewing matrix to the vertex shader
-  glUseProgram(program);
-  int vView_uniform = glGetUniformLocation(program, "vView");
-  if (vView_uniform == -1) {
-    fprintf(stderr, "Could not bind location: vView\n");
-    exit(0);
-  }
-  glUniformMatrix4fv(vView_uniform, 1, GL_FALSE, glm::value_ptr(view));
+void renderTerrain(GLuint program, const Mesh& terrain, const AppState& state,
+                   float time, const OrbitCamera& camera, float aspect) {
+    glEnable(GL_DEPTH_TEST);
+    glm::mat4 view = camera.view();
+    glm::mat4 projection = camera.projection(aspect);
+    setTerrainUniforms(program, state, camera, time, view, projection);
+    terrain.draw();
 }
 
-void setupProjectionTransformation(unsigned int &program, int screen_width,
-                                   int screen_height) {
-  // Projection transformation
-  float aspect = (float)screen_width / (float)screen_height;
-  glm::mat4 projection;
-  if (!isOrthographic) {
-    projection = glm::perspective(
-        45.0f, (GLfloat)screen_width / (GLfloat)screen_height, 0.1f, 1000.0f);
-  } else {
-    projection = glm::ortho(-(GLfloat)screen_width / (2.0f * orthoFactor),
-                            (GLfloat)screen_width / (2.0f * orthoFactor),
-                            -(GLfloat)screen_height / (2.0f * orthoFactor),
-                            (GLfloat)screen_height / (2.0f * orthoFactor), 0.1f,
-                            1000.0f);
-  }
+void renderNoiseLab(GLuint program, GLuint screenVao, const AppState& state,
+                    float time, float aspect) {
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(program);
+    setNoiseUniforms(program, state, time);
+    setInt(program, "uViewMode", state.labMode);
+    setFloat(program, "uViewScale", state.viewScale);
+    setFloat(program, "uAspect", aspect);
+    setInt(program, "uRawOutput", 0);
+    setFloat(program, "uReferenceScale", 1.0f);
 
-  // Pass on the projection matrix to the vertex shader
-  glUseProgram(program);
-  int vProjection_uniform = glGetUniformLocation(program, "vProjection");
-  if (vProjection_uniform == -1) {
-    fprintf(stderr, "Could not bind location: vProjection\n");
-    exit(0);
-  }
-  glUniformMatrix4fv(vProjection_uniform, 1, GL_FALSE,
-                     glm::value_ptr(projection));
+    glBindVertexArray(screenVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glEnable(GL_DEPTH_TEST);
+}
+
+std::string timestampName(const char* prefix) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    std::ostringstream ss;
+    ss << prefix << "_" << std::put_time(&tm, "%Y%m%d_%H%M%S") << ".ppm";
+    return ss.str();
+}
+
+bool captureFramebuffer(const std::string& path, int width, int height) {
+    std::vector<unsigned char> pixels(static_cast<size_t>(width) * height * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    return savePPM(path, width, height, pixels.data(), true);
+}
+
+void saveScreenshot(int width, int height) {
+    std::filesystem::create_directories("screenshots");
+    std::string path = "screenshots/" + timestampName("demo");
+    if (captureFramebuffer(path, width, height)) {
+        std::cout << "Saved screenshot: " << path << std::endl;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Command-line handling (headless experiment sweeps)
+// -----------------------------------------------------------------------------
+struct CliOptions {
+    bool experiment = false;
+    bool visible = false;
+    bool showHelp = false;
+    int width = 1280;
+    int height = 800;
+    int demo = -1;
+    int renderFrames = 2;
+    std::string screenshotPath;
+    ExperimentSettings experimentSettings;
+};
+
+std::vector<int> parseIntList(const std::string& text) {
+    std::vector<int> values;
+    std::string normalized = text;
+    std::replace(normalized.begin(), normalized.end(), ',', ' ');
+    std::istringstream ss(normalized);
+    int value = 0;
+    while (ss >> value) values.push_back(value);
+    return values;
+}
+
+std::vector<float> parseFloatList(const std::string& text) {
+    std::vector<float> values;
+    std::string normalized = text;
+    std::replace(normalized.begin(), normalized.end(), ',', ' ');
+    std::istringstream ss(normalized);
+    float value = 0.0f;
+    while (ss >> value) values.push_back(value);
+    return values;
+}
+
+CliOptions parseArgs(int argc, char** argv) {
+    CliOptions options;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto next = [&](const char* missing) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << missing << std::endl;
+                std::exit(1);
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            options.showHelp = true;
+        } else if (arg == "--experiment") {
+            options.experiment = true;
+            options.experimentSettings.outputDir = next("--experiment");
+            options.experimentSettings.maxOctaves = 12;
+        } else if (arg == "--visible") {
+            options.visible = true;
+        } else if (arg == "--width") {
+            options.width = std::max(320, std::stoi(next("--width")));
+        } else if (arg == "--height") {
+            options.height = std::max(240, std::stoi(next("--height")));
+        } else if (arg == "--demo") {
+            options.demo = std::clamp(std::stoi(next("--demo")), 1, 4) - 1;
+        } else if (arg == "--screenshot") {
+            options.screenshotPath = next("--screenshot");
+        } else if (arg == "--render-frames") {
+            options.renderFrames = std::max(1, std::stoi(next("--render-frames")));
+        } else if (arg == "--resolution") {
+            options.experimentSettings.resolution =
+                std::max(16, std::stoi(next("--resolution")));
+        } else if (arg == "--frames") {
+            options.experimentSettings.frames =
+                std::max(1, std::stoi(next("--frames")));
+        } else if (arg == "--warmup") {
+            options.experimentSettings.warmup =
+                std::max(0, std::stoi(next("--warmup")));
+        } else if (arg == "--max-octaves") {
+            options.experimentSettings.maxOctaves =
+                std::clamp(std::stoi(next("--max-octaves")), 1, 12);
+        } else if (arg == "--types") {
+            options.experimentSettings.types = parseIntList(next("--types"));
+        } else if (arg == "--persistences") {
+            options.experimentSettings.persistences =
+                parseFloatList(next("--persistences"));
+        } else if (arg == "--frequencies") {
+            options.experimentSettings.frequencies =
+                parseFloatList(next("--frequencies"));
+        } else if (arg == "--fades") {
+            options.experimentSettings.fades = parseIntList(next("--fades"));
+        } else {
+            std::cerr << "Unknown argument: " << arg << std::endl;
+            options.showHelp = true;
+        }
+    }
+    return options;
+}
+
+void printHelp() {
+    std::cout
+        << "Procedural Noise and Textures - Team 11\n\n"
+        << "Interactive mode:\n"
+        << "  ./Project\n"
+        << "  Keys 1..4 switch demos; B toggles bump; Space pauses animation; R resets camera.\n\n"
+        << "Headless experiment sweep:\n"
+        << "  ./Project --experiment experiments/run [options]\n"
+        << "Options:\n"
+        << "  --resolution N        image size (default 512)\n"
+        << "  --frames N            timed frames per configuration (default 20)\n"
+        << "  --warmup N            warm-up frames (default 3)\n"
+        << "  --max-octaves N       reference octave count (default 12)\n"
+        << "  --types a,b,c         base noise: 0=value 1=Perlin 2=simplex\n"
+        << "  --persistences a,b    persistence values (default 0.3,0.5,0.7)\n"
+        << "  --frequencies a,b     base frequencies (default 2,4,8)\n"
+        << "  --fades a,b           fade curve: 0=quintic 1=cubic\n"
+        << "  --width/--height N    window size (default 1280x800)\n"
+        << "  --visible             show the window during a sweep\n\n"
+        << "Single-demo capture:\n"
+        << "  ./Project --demo N --screenshot out.ppm [--width W --height H]\n\n"
+        << "Analysis tool:\n"
+        << "  ./noise_analysis --batch experiments/run\n"
+        << "  ./noise_analysis image.ppm --radial radial.csv --angular angular.csv\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    CliOptions cli = parseArgs(argc, argv);
+    if (cli.showHelp) {
+        printHelp();
+        return 0;
+    }
+
+    GLFWwindow* window = setupWindow(cli.width, cli.height,
+                                     cli.experiment ? cli.visible : true);
+    if (!window) return 1;
+
+    GLuint sceneProgram = createProgram("./shaders/scene.vert", "./shaders/scene.frag");
+    GLuint terrainProgram = createProgram("./shaders/terrain.vert", "./shaders/terrain.frag");
+    GLuint screenProgram = createProgram("./shaders/screen.vert", "./shaders/screen.frag");
+    if (!sceneProgram || !terrainProgram || !screenProgram) {
+        std::cerr << "Shader compilation failed." << std::endl;
+        cleanup(window);
+        return 1;
+    }
+
+    GLuint screenVao = 0;
+    glGenVertexArrays(1, &screenVao);
+
+    // -------------------------------------------------------------------------
+    // Headless experiment mode
+    // -------------------------------------------------------------------------
+    if (cli.experiment) {
+        ExperimentRunner experiment;
+        if (!experiment.start(screenProgram, cli.experimentSettings)) {
+            std::cerr << experiment.status() << std::endl;
+            cleanup(window);
+            return 1;
+        }
+
+        std::cout << "Running experiment: " << experiment.total()
+                  << " configurations" << std::endl;
+        int lastPrinted = -1;
+        while (experiment.running()) {
+            experiment.step();
+            int done = experiment.completed();
+            if (done == experiment.total() || done % 12 == 0) {
+                if (done != lastPrinted) {
+                    std::cout << "  " << done << "/" << experiment.total()
+                              << "  " << experiment.status() << std::endl;
+                    lastPrinted = done;
+                }
+            }
+            glfwPollEvents();
+        }
+        std::cout << experiment.status() << std::endl;
+        experiment.shutdown();
+
+        glDeleteVertexArrays(1, &screenVao);
+        cleanup(window);
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // Interactive mode
+    // -------------------------------------------------------------------------
+    Mesh sphere = createSphere(1.0f, 72, 108);
+    Mesh cube = createCube(1.0f);
+    Mesh plane = createPlane(45.0f, 1);
+    Mesh terrain = createTerrainGrid(24.0f, 256);
+
+    AppState state;
+    OrbitCamera camera;
+    camera.resetForDemo(state.demo);
+
+    ExperimentSettings experimentSettings;
+    char outputDirBuffer[256] = "experiments/run";
+    ExperimentRunner experiment;
+
+    ImVec4 clearColor(0.055f, 0.060f, 0.075f, 1.0f);
+
+    auto renderScene = [&](int displayWidth, int displayHeight) -> bool {
+        if (displayHeight <= 0) return false;
+        float aspect = static_cast<float>(displayWidth) /
+                       static_cast<float>(displayHeight);
+
+        glViewport(0, 0, displayWidth, displayHeight);
+
+        if (state.demo == 1) {
+            clearColor = ImVec4(0.55f, 0.68f, 0.82f, 1.0f);
+        } else if (state.demo == 2) {
+            clearColor = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            clearColor = ImVec4(0.055f, 0.060f, 0.075f, 1.0f);
+        }
+
+        glClearColor(clearColor.x, clearColor.y, clearColor.z, clearColor.w);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        if (state.demo == 0) {
+            glUseProgram(sceneProgram);
+            renderGallery(sceneProgram, sphere, cube, plane, state, state.time,
+                          camera, aspect);
+        } else if (state.demo == 1) {
+            glUseProgram(terrainProgram);
+            renderTerrain(terrainProgram, terrain, state, state.time, camera, aspect);
+        } else if (state.demo == 2) {
+            renderNoiseLab(screenProgram, screenVao, state, state.time, aspect);
+        } else {
+            glUseProgram(sceneProgram);
+            renderBumpDemo(sceneProgram, sphere, plane, state, state.time,
+                           camera, aspect);
+        }
+        return true;
+    };
+
+    // Optional single-demo capture, useful for the report and for smoke tests.
+    if (cli.demo >= 0) {
+        state.demo = cli.demo;
+        camera.resetForDemo(state.demo);
+        state.animate = false;
+
+        // Render into an offscreen target so the capture size is independent
+        // of whatever the window manager does to the window.
+        GLuint captureFbo = 0, captureTexture = 0, captureDepth = 0;
+        glGenFramebuffers(1, &captureFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, captureFbo);
+        glGenTextures(1, &captureTexture);
+        glBindTexture(GL_TEXTURE_2D, captureTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cli.width, cli.height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, captureTexture, 0);
+        glGenRenderbuffers(1, &captureDepth);
+        glBindRenderbuffer(GL_RENDERBUFFER, captureDepth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
+                              cli.width, cli.height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                  GL_RENDERBUFFER, captureDepth);
+
+        bool captureOk = glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+                         GL_FRAMEBUFFER_COMPLETE;
+        for (int i = 0; i < cli.renderFrames && captureOk; ++i) {
+            glfwPollEvents();
+            state.time += 1.0f / 60.0f;
+            renderScene(cli.width, cli.height);
+        }
+
+        std::string path = cli.screenshotPath;
+        if (path.empty()) {
+            std::filesystem::create_directories("screenshots");
+            path = "screenshots/demo" + std::to_string(state.demo + 1) + ".ppm";
+        }
+        if (captureOk && captureFramebuffer(path, cli.width, cli.height)) {
+            std::cout << "Saved demo screenshot: " << path << std::endl;
+        } else {
+            std::cerr << "Could not save " << path << std::endl;
+        }
+
+        glDeleteRenderbuffers(1, &captureDepth);
+        glDeleteTextures(1, &captureTexture);
+        glDeleteFramebuffers(1, &captureFbo);
+        glDeleteVertexArrays(1, &screenVao);
+        sphere.destroy();
+        cube.destroy();
+        plane.destroy();
+        terrain.destroy();
+        cleanup(window);
+        return 0;
+    }
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        ImGuiIO& io = ImGui::GetIO();
+        float dt = std::min(io.DeltaTime, 0.05f);
+        if (state.animate) state.time += dt;
+
+        // Keyboard shortcuts (when ImGui is not typing).
+        if (!io.WantCaptureKeyboard) {
+            if (ImGui::IsKeyPressed(GLFW_KEY_1)) { state.demo = 0; camera.resetForDemo(0); }
+            if (ImGui::IsKeyPressed(GLFW_KEY_2)) { state.demo = 1; camera.resetForDemo(1); }
+            if (ImGui::IsKeyPressed(GLFW_KEY_3)) { state.demo = 2; camera.resetForDemo(2); }
+            if (ImGui::IsKeyPressed(GLFW_KEY_4)) { state.demo = 3; camera.resetForDemo(3); }
+            if (ImGui::IsKeyPressed(GLFW_KEY_B)) state.bumpEnabled = !state.bumpEnabled;
+            if (ImGui::IsKeyPressed(GLFW_KEY_SPACE)) state.animate = !state.animate;
+            if (ImGui::IsKeyPressed(GLFW_KEY_R)) camera.resetForDemo(state.demo);
+            if (ImGui::IsKeyPressed(GLFW_KEY_N)) state.debugNormals = !state.debugNormals;
+            if (ImGui::IsKeyPressed(GLFW_KEY_F)) state.screenshotRequested = true;
+        }
+
+        camera.update(io, state.demo != 2);
+
+        // ---------------------------------------------------------------------
+        // UI
+        // ---------------------------------------------------------------------
+        ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(390, 640), ImGuiCond_FirstUseEver);
+        ImGui::Begin("Procedural Noise and Textures");
+
+        ImGui::Text("%.1f FPS  (%.2f ms/frame)", io.Framerate,
+                    1000.0f / std::max(io.Framerate, 0.001f));
+        ImGui::TextDisabled("Team 11, CG_04");
+
+        ImGui::Separator();
+        ImGui::Text("Demos");
+        if (ImGui::Button("1  Materials", ImVec2(180, 0))) {
+            state.demo = 0; camera.resetForDemo(0);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("2  Terrain", ImVec2(180, 0))) {
+            state.demo = 1; camera.resetForDemo(1);
+        }
+        if (ImGui::Button("3  Noise lab", ImVec2(180, 0))) {
+            state.demo = 2; camera.resetForDemo(2);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("4  Bump/animation", ImVec2(180, 0))) {
+            state.demo = 3; camera.resetForDemo(3);
+        }
+        ImGui::TextDisabled("Keys 1..4 switch demo, B bump, Space pause, R reset, F screenshot");
+
+        ImGui::Separator();
+        ImGui::Text("Noise parameters");
+        const char* noiseTypes[] = {"Value noise", "Perlin gradient", "Simplex"};
+        ImGui::Combo("Base noise", &state.noiseType, noiseTypes, 3);
+        const char* fadeModes[] = {"Quintic fade", "Cubic fade"};
+        ImGui::Combo("Fade curve", &state.fadeMode, fadeModes, 2);
+        ImGui::SliderInt("Octaves", &state.octaves, 1, 12);
+        ImGui::SliderFloat("Persistence", &state.persistence, 0.1f, 0.9f);
+        ImGui::SliderFloat("Lacunarity", &state.lacunarity, 1.5f, 3.0f);
+        ImGui::SliderFloat("Base frequency", &state.frequency, 0.25f, 16.0f);
+        ImGui::SliderFloat("Domain warp", &state.warpStrength, 0.0f, 1.5f);
+        ImGui::Checkbox("Animate (time axis)", &state.animate);
+        ImGui::SameLine();
+        ImGui::Checkbox("Rotate objects", &state.rotateObjects);
+        ImGui::SliderFloat("Ambient", &state.ambient, 0.0f, 0.6f);
+        ImGui::SliderFloat("Shininess", &state.shininess, 2.0f, 128.0f);
+
+        ImGui::Separator();
+        if (state.demo == 0) {
+            ImGui::Text("Demo 1: marble, wood and clouds on spheres");
+            ImGui::TextDisabled("Stone cube uses bump; brick wall is the original texture.");
+            ImGui::Checkbox("Bump mapping", &state.bumpEnabled);
+            ImGui::SliderFloat("Bump strength", &state.bumpStrength, 0.0f, 0.8f);
+        } else if (state.demo == 1) {
+            ImGui::Text("Demo 2: fBm terrain");
+            ImGui::SliderFloat("Terrain height", &state.terrainHeight, 0.5f, 8.0f);
+            ImGui::SliderFloat("Water level", &state.waterLevel, 0.0f, 0.7f);
+        } else if (state.demo == 2) {
+            ImGui::Text("Demo 3: noise laboratory");
+            const char* labModes[] = {
+                "Raw base noise", "fBm", "Turbulence", "Domain-warped fBm",
+                "fBm gradient magnitude", "fBm colour ramp"
+            };
+            ImGui::Combo("View", &state.labMode, labModes, 6);
+            ImGui::SliderFloat("View scale", &state.viewScale, 0.25f, 8.0f);
+        } else {
+            ImGui::Text("Demo 4: noise-driven bump mapping");
+            const char* materialNames[] = {
+                "Marble", "Wood", "Clouds", "Stone", "Raw noise", "Plain",
+                "Brick"
+            };
+            ImGui::Combo("Material", &state.material, materialNames, 7);
+            ImGui::Checkbox("Bump mapping", &state.bumpEnabled);
+            ImGui::SliderFloat("Bump strength", &state.bumpStrength, 0.0f, 0.8f);
+            ImGui::Checkbox("Show perturbed normals", &state.debugNormals);
+        }
+
+        ImGui::Separator();
+        ImGui::Text("Experiment harness");
+        ImGui::InputText("Output directory", outputDirBuffer,
+                         sizeof(outputDirBuffer));
+        ImGui::SliderInt("Image size", &experimentSettings.resolution, 128, 1024);
+        ImGui::SliderInt("Timed frames", &experimentSettings.frames, 1, 100);
+
+        static bool typeSel[3] = {true, true, true};
+        static bool fadeSel[2] = {true, true};
+        static bool persistenceSel[3] = {true, true, true};
+        static bool frequencySel[3] = {true, true, true};
+        static const float persistenceValues[3] = {0.3f, 0.5f, 0.7f};
+        static const float frequencyValues[3] = {2.0f, 4.0f, 8.0f};
+
+        ImGui::TextDisabled("Base noise / fade / persistence / frequency");
+        ImGui::Checkbox("Value", &typeSel[0]); ImGui::SameLine();
+        ImGui::Checkbox("Perlin", &typeSel[1]); ImGui::SameLine();
+        ImGui::Checkbox("Simplex", &typeSel[2]);
+        ImGui::Checkbox("Quintic", &fadeSel[0]); ImGui::SameLine();
+        ImGui::Checkbox("Cubic", &fadeSel[1]);
+        ImGui::Checkbox("p=0.3", &persistenceSel[0]); ImGui::SameLine();
+        ImGui::Checkbox("p=0.5", &persistenceSel[1]); ImGui::SameLine();
+        ImGui::Checkbox("p=0.7", &persistenceSel[2]);
+        ImGui::Checkbox("f=2", &frequencySel[0]); ImGui::SameLine();
+        ImGui::Checkbox("f=4", &frequencySel[1]); ImGui::SameLine();
+        ImGui::Checkbox("f=8", &frequencySel[2]);
+
+        if (!experiment.running()) {
+            if (ImGui::Button("Run full parameter sweep")) {
+                experimentSettings.outputDir = outputDirBuffer;
+                experimentSettings.maxOctaves = 12;
+                experimentSettings.types.clear();
+                experimentSettings.fades.clear();
+                experimentSettings.persistences.clear();
+                experimentSettings.frequencies.clear();
+                for (int i = 0; i < 3; ++i)
+                    if (typeSel[i]) experimentSettings.types.push_back(i);
+                for (int i = 0; i < 2; ++i)
+                    if (fadeSel[i]) experimentSettings.fades.push_back(i);
+                for (int i = 0; i < 3; ++i)
+                    if (persistenceSel[i])
+                        experimentSettings.persistences.push_back(persistenceValues[i]);
+                for (int i = 0; i < 3; ++i)
+                    if (frequencySel[i])
+                        experimentSettings.frequencies.push_back(frequencyValues[i]);
+
+                if (!experiment.start(screenProgram, experimentSettings)) {
+                    std::cerr << experiment.status() << std::endl;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Export screenshot")) state.screenshotRequested = true;
+        } else {
+            ImGui::ProgressBar(experiment.progress(), ImVec2(-1, 0));
+            if (ImGui::Button("Cancel experiment")) experiment.cancel();
+        }
+        ImGui::TextWrapped("%s", experiment.status().c_str());
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Headless sweep:");
+        ImGui::TextDisabled("./Project --experiment experiments/run");
+        ImGui::TextDisabled("Analyze:");
+        ImGui::TextDisabled("./noise_analysis --batch experiments/run");
+
+        ImGui::End();
+
+        // One experiment configuration per frame keeps the UI responsive.
+        if (experiment.running()) experiment.step();
+
+        int displayWidth = 0, displayHeight = 0;
+        glfwGetFramebufferSize(window, &displayWidth, &displayHeight);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (!renderScene(displayWidth, displayHeight)) {
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            glfwSwapBuffers(window);
+            continue;
+        }
+
+        if (state.screenshotRequested) {
+            saveScreenshot(displayWidth, displayHeight);
+            state.screenshotRequested = false;
+        }
+
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(window);
+    }
+
+    experiment.shutdown();
+    sphere.destroy();
+    cube.destroy();
+    plane.destroy();
+    terrain.destroy();
+    glDeleteVertexArrays(1, &screenVao);
+    cleanup(window);
+    return 0;
 }

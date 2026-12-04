@@ -1,30 +1,41 @@
 %%
-%% CSE 333/533 - Assignment 02: Transformations, Viewing and Projection
-%% Author: Keshav Singh (Roll No. 2024300)
+%% CG_04 Course Project -- Procedural Noise and Textures
+%% Team 11: Keshav Singh, Karanveer Singh
 %%
-\documentclass[acmlarge]{acmart}
+\documentclass[acmlarge,nonacm]{acmart}
+
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+\setcopyright{none}
 
 \usepackage{amsmath}
+\usepackage{booktabs}
 \usepackage{listings}
 \usepackage{xcolor}
-\usepackage{cleveref}   % after hyperref (loaded by acmart)
+\usepackage{pgfplots}
+\usepackage{cleveref}
+\pgfplotsset{compat=1.18}
 
 \lstset{
   language=C++,
-  basicstyle=\footnotesize\ttfamily,
-  keywordstyle=\color{blue},
+  basicstyle=\scriptsize\ttfamily,
+  keywordstyle=\color{blue!70!black},
   commentstyle=\color{gray},
   numbers=none,
   frame=single,
   breaklines=true,
-  showstringspaces=false
+  showstringspaces=false,
+  columns=fullflexible
 }
 
 \emergencystretch=2em
+\raggedbottom
 
 \begin{document}
 
-\title{Assignment 02: Transformations, Viewing, and Projection}
+\title[Procedural Noise and Textures]{Procedural Noise and Textures}
+\subtitle{GPU Implementation, Interactive Demos, and an Empirical Study}
 
 \author{Keshav Singh}
 \email{keshav24300@iiitd.ac.in}
@@ -34,249 +45,976 @@
   \country{India}
 }
 
+\author{Karanveer Singh}
+\email{karanveer24294@iiitd.ac.in}
+\affiliation{%
+  \institution{Indraprastha Institute of Information Technology, Delhi}
+  \city{New Delhi}
+  \country{India}
+}
+
 \begin{abstract}
-This report describes camera motion along a 3D spiral for Assignment~02 of
-CSE~333/533. The camera rides on the spiral and looks at the origin, with
-perspective and orthographic projection, pause/resume and manual stepping. We
-derive the tangent vector analytically, build an orthonormal camera basis from
-it, and prove that this basis is never degenerate for the given spiral.
+Procedural texturing replaces stored image data with a compact,
+resolution-independent function evaluated at each shading point. We implement
+Ken Perlin's image-synthesizer pipeline on the GPU: value, gradient (Perlin) and
+simplex noise in 2D and 3D, with both the original cubic fade and the improved
+quintic fade; fBm and turbulence; domain warping; marble, wood, cloud, stone
+and brick materials; a displaced fBm terrain; and noise-driven bump mapping with
+animation. An interactive C++/OpenGL viewer exposes four keyboard-selectable
+demos, and an automated experiment harness renders controlled parameter sweeps
+into an offscreen framebuffer, measures GPU time with OpenGL timer queries,
+exports PPM images, and computes RMSE against a 12-octave reference. A
+standalone C++ FFT tool produces radially and angularly averaged power spectra.
+Across 204 rendered configurations we find that GPU cost is linear in octave
+count ($R^2\ge 0.997$; Perlin costs $0.0026$\,ms per octave at $256^2$), that
+RMSE falls by roughly the persistence factor per added octave until the 8-bit
+output floor, and that the radial spectral falloff for Perlin noise changes from
+$-4.61$ to $-2.44$ as persistence goes from $0.3$ to $0.7$. Value noise is the
+most anisotropic base noise and simplex the least. All numbers in this report
+were produced by the included harness and analysis tool.
 \end{abstract}
 
-\keywords{spiral camera motion, viewing transformation, projection,
-orthonormal basis, OpenGL}
+\keywords{procedural noise, Perlin noise, simplex noise, fBm, turbulence,
+domain warping, bump mapping, terrain, GPU timing, spectral analysis}
 
 \maketitle
-\newpage
 
-\section{Notation and Design}
+\section{Introduction}
 
-The camera moves along the spiral
-\begin{align}
-  x(\theta) &= r(\theta)\cos(k\theta), \label{eq:x}\\
-  y(\theta) &= h\cos\theta, \label{eq:y}\\
-  z(\theta) &= r(\theta)\sin(k\theta), \label{eq:z}
-\end{align}
-with $r(\theta)=\sqrt{R^2+4h^2\cos^2\theta}$, neck radius $R$, height $2h$,
-$k$ cycles and $\theta\in[0,2\pi]$; the program uses $R=h=25$, $k=8$. The program builds on the template code provided by the course teaching staff~\cite{template}, written in C++ with OpenGL~\cite{khronos}, GLFW~\cite{glfw} for the window and keyboard input, Dear ImGui~\cite{imgui} for the interface and GLM~\cite{glm} for the view and projection matrices; the viewing and projection pipeline follows~\cite{learnopengl}.
+Image-based textures consume memory, tile visibly, and are difficult to vary
+continuously. Perlin's \emph{An Image Synthesizer}~\cite{perlin1985} instead
+defines surface detail as a band-limited pseudo-random function of position:
+the renderer evaluates noise per sample and combines scaled copies to mimic the
+self-similar structure of natural materials. The result is resolution
+independent, parameterizable, and requires no texture storage. Perlin's later
+\emph{Improving Noise}~\cite{perlin2002} replaced the cubic interpolant with a
+quintic one whose first and second derivatives vanish at the lattice, removing
+second-order discontinuities. Practical fBm, warping and terrain recipes are
+widely documented by Quilez~\cite{iq}.
 
-\paragraph{Design choices.} The camera state is only the scalar
-\texttt{spiralTheta} plus the flags \texttt{isPaused}, \texttt{isOrthographic}
-and \texttt{isq1}. The camera position and frame are recomputed from
-\texttt{spiralTheta} at every update, so no history is stored. Keys
-\texttt{1}/\texttt{2} select the Q1 camera (fixed $Y$ up) or the Q2 camera
-(tangent-based frame).
+This project implements the complete pipeline in real time on the GPU and
+studies it quantitatively. The contributions are:
 
-\section{Task 1}
+\begin{itemize}
+  \item a shared GLSL noise library with value, gradient and simplex noise in
+        2D and 3D, cubic and quintic fade, fBm, turbulence, domain warping and
+        finite-difference gradients;
+  \item five materials (marble, wood, clouds, stone, brick) and a displaced,
+        shaded fBm terrain;
+  \item noise-driven bump mapping with animation and a perturbed-normal debug
+        view;
+  \item a four-demo interactive viewer with keyboard switching;
+  \item a reproducible experiment harness (fixed offscreen resolution, GPU
+        timer queries, PPM export, CSV, RMSE) and a standalone C++ FFT
+        spectrum analyzer;
+  \item an empirical study of cost and quality across noise type, octave count,
+        persistence, base frequency and fade curve.
+\end{itemize}
 
-\subsection{Camera on the spiral (Q1a)}
+Section~\ref{sec:background} reviews the noise and shading mathematics.
+Section~\ref{sec:implementation} describes the implementation,
+Section~\ref{sec:method} the experimental method, and
+Section~\ref{sec:results} the measured results. Section~\ref{sec:discussion}
+discusses limitations and Section~\ref{sec:conclusion} concludes.
 
-\texttt{spiral()} evaluates \cref{eq:x,eq:y,eq:z} at \texttt{spiralTheta} to
-give the camera position $\mathbf{C}$, and
-\begin{lstlisting}
-view = glm::lookAt(camPos, glm::vec3(0.0), glm::vec3(0.0, 1.0, 0.0));
-\end{lstlisting}
-looks at the origin with $Y$ up. This is always valid: $\|\mathbf{C}\|\ge
-r(\theta)\ge R>0$ and $\mathbf{C}$ has a nonzero horizontal part, so it is never
-parallel to the up vector. A frame is shown in \cref{fig:q1}(a).
+\section{Background}\label{sec:background}
 
-\subsection{Projection toggle (Q1b)}
+\subsection{Gradient noise and fade curves}
 
-\texttt{O} sets \texttt{isOrthographic = true} and \texttt{P} sets it to false;
-the projection matrix is rebuilt immediately after each change. A frame is shown
-in \cref{fig:q1}(b).
+A lattice noise function assigns a pseudo-random value or gradient to each
+integer cell. For gradient noise, the contribution of a corner $c$ is
+$g_c\cdot(x-c)$, where $g_c$ is a pseudo-random unit-ish gradient. The corner
+contributions are blended with a fade curve applied to the fractional position
+$t\in[0,1]$:
+\begin{equation}
+  f_{\text{cubic}}(t)=3t^2-2t^3,
+  \qquad
+  f_{\text{quintic}}(t)=6t^5-15t^4+10t^3 .
+  \label{eq:fade}
+\end{equation}
+The cubic curve has a discontinuous second derivative at the lattice; the
+quintic curve has zero first and second derivatives there, so gradients and
+normals vary smoothly across cells. Value noise uses the same blend but
+interpolates hash values rather than gradients. Simplex noise evaluates a
+smaller number of weighted contributions on a skewed lattice and is more
+isotropic; our implementation uses the standard 2D and 3D constructions with
+hash-selected gradients~\cite{perlin2002,gustavson}.
 
-\begin{figure}[t]
-  \centering
-  \begin{minipage}[t]{0.48\linewidth}
-    \centering
-    \includegraphics[width=\linewidth,height=0.3\textheight,keepaspectratio]{1}\\
-    (a) Perspective (Q1a)
-  \end{minipage}\hfill
-  \begin{minipage}[t]{0.48\linewidth}
-    \centering
-    \includegraphics[width=\linewidth,height=0.3\textheight,keepaspectratio]{2}\\
-    (b) Orthographic (Q1b)
-  \end{minipage}
-  \caption{Camera on the spiral looking at the origin with $Y$ up.}
-  \Description{Two screenshots of the cube and spiral seen from a camera on the
-  spiral: left in perspective projection, right in orthographic projection.}
-  \label{fig:q1}
-\end{figure}
+\subsection{Fractal sums}
 
-\subsection{Pause/resume and manual stepping (Q1c)}
+Natural surfaces contain detail at many scales. Fractional Brownian motion
+(fBm) sums octaves with geometrically decreasing amplitude,
+\begin{equation}
+  F_N(x)=\frac{\sum_{i=0}^{N-1} p^i\,n(2^i x)}{\sum_{i=0}^{N-1} p^i},
+  \label{eq:fbm}
+\end{equation}
+where $p$ is the persistence and the lacunarity is fixed at $2$ in our
+experiments. Turbulence uses $|n(2^i x)|$ instead, producing sharp creases
+useful for marble and clouds. Because the denominator normalizes the sum, $F_N$
+stays in the same range as the base noise for every $N$, which makes
+images at different octave counts directly comparable.
 
-Space toggles \texttt{isPaused}; on resume the accumulator is cleared so the
-animation does not jump. While paused, Left/Right decrease/increase
-\texttt{spiralTheta} by half an animation step ($0.125^\circ$) and update the
-view immediately. No wrapping is needed for manual steps since the curve is
-periodic.
-\begin{lstlisting}
-if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_SPACE)) {
-  isPaused = !isPaused;
-  if (!isPaused) timeAccumulator = 0;
-}
-if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_LEFT) && isPaused) {
-  spiralTheta -= spiralDeltaTheta * 0.5;
-  setupViewTransformation(shaderProgram, spiralTheta);
-}
-if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(GLFW_KEY_RIGHT) && isPaused) {
-  spiralTheta += spiralDeltaTheta * 0.5;
-  setupViewTransformation(shaderProgram, spiralTheta);
-}
+\subsection{Domain warping and bump mapping}
 
-float dt = ImGui::GetIO().DeltaTime;
-timeAccumulator += dt;
-if (timeAccumulator >= updateInterval && !isPaused) {
-  timeAccumulator -= updateInterval;
-  spiralTheta += spiralDeltaTheta;
-  if (spiralTheta >= 2.0 * M_PI) spiralTheta -= 2.0 * M_PI;
-  setupViewTransformation(shaderProgram, spiralTheta);
-}
-\end{lstlisting}
+Domain warping evaluates the field at a displaced position,
+\begin{equation}
+  W(x)=x+s\,\bigl(F_N(x+o_1),\,F_N(x+o_2),\,F_N(x+o_3)\bigr),
+  \label{eq:warp}
+\end{equation}
+with fixed offsets $o_i$ and strength $s$. This bends isolines into flowing
+shapes and is used for clouds, smoke-like patterns and optional terrain
+distortion.
+
+Bump mapping perturbs the geometric normal $n$ by the tangential part of the
+height gradient,
+\begin{equation}
+  n' = \operatorname{normalize}\!\left(n-\beta\,\nabla_T h\right),
+  \qquad
+  \nabla_T h=\nabla h-n\,(n\cdot\nabla h),
+  \label{eq:bump}
+\end{equation}
+where $h$ is an fBm height field and $\beta$ controls the apparent relief. We
+evaluate $\nabla h$ by central differences, so the surface geometry is
+unchanged and the effect is purely a shading perturbation.
+
+\section{Implementation}\label{sec:implementation}
+
+\subsection{Framework and architecture}
+
+The application is written in C++17 with OpenGL 3.3 core, GLSL, GLFW, GLEW and
+GLM, and uses Dear ImGui for the control panel. All noise is evaluated in
+shaders; only mesh positions, normals and UVs are uploaded. The scene contains
+a UV sphere, a cube, a ground plane and a $256\times256$ terrain grid, generated
+in \texttt{src/mesh.cpp}. A small shader loader in \texttt{src/utils.cpp}
+expands recursive \texttt{\#include} directives, so the shared noise library
+\texttt{shaders/noise.glsl} is textually included by the scene, terrain and
+screen shaders.
+
+The interactive viewer supports four demos selected with the number keys:
 
 \begin{center}
-\begin{tabular}{@{}ll@{}}
-\texttt{O} / \texttt{P} & orthographic / perspective projection\\
-\texttt{Space} & pause / resume\\
-\texttt{Left} / \texttt{Right} & decrease / increase \texttt{spiralTheta} (paused)\\
-\texttt{1} / \texttt{2} & Q1 camera / Q2 camera\\
+\small
+\begin{tabular}{@{}cl@{}}
+\toprule
+Key & Demo \\
+\midrule
+\texttt{1} & gallery: marble, wood, clouds, brick wall; stone cube \\
+\texttt{2} & fBm terrain with water, height/slope colouring and fog \\
+\texttt{3} & noise laboratory: raw noise, fBm, turbulence, warping, gradients \\
+\texttt{4} & bump-mapping/animation showcase with normal debug view \\
+\bottomrule
 \end{tabular}
 \end{center}
 
-\section{Task 2}
+The camera orbits with the mouse, pans with the right button, and zooms with the
+wheel. \texttt{B} toggles bump mapping, \texttt{Space} pauses animation,
+\texttt{R} resets the camera, \texttt{N} shows perturbed normals and \texttt{F}
+saves a screenshot.
 
-\subsection{Tangent vector (Q2a)}
+\subsection{Noise core}
 
-We denote the tangent $\mathbf{v}(\theta)$ of the assignment by $\mathbf{t}(\theta)$,
-to keep $\mathbf{v}$ free for the camera basis below. From \cref{eq:y},
-$dy/d\theta=-h\sin\theta$. Differentiating $r^2=R^2+4h^2\cos^2\theta$ gives
+\texttt{shaders/noise.glsl} implements all base noises behind one interface.
+Instead of Perlin's permutation table, a 32-bit integer hash mixes the cell
+coordinates:
+\begin{lstlisting}
+uint nose_hashMix(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16; return x;
+}
+float noise_hash01(ivec2 p) {
+    return float(noise_hashCell(p) & 0x00ffffffu) * (1.0 / 16777215.0);
+}
+\end{lstlisting}
+Fixed gradient sets (8 directions in 2D, 12 in 3D) avoid trigonometric
+per-call costs and give good spatial behaviour. Value noise returns
+$2h-1\in[-1,1]$; gradient noise is scaled by $1.45$ to fill the practical
+range; simplex noise uses the standard $70$ (2D) and $32$ (3D) scale factors.
+The fade mode is a uniform: \texttt{0} selects quintic and \texttt{1} selects
+cubic. Simplex noise is smooth by construction and ignores the fade mode, but
+keeps the same signature so any base noise can feed the fractal sums.
+
+The fractal functions are intentionally simple:
+\begin{lstlisting}
+float fbmRaw(vec3 p, int octaves, float persistence,
+             float lacunarity, int type, int fadeMode) {
+    int n = clamp(octaves, 1, NOISE_MAX_OCTAVES);
+    float sum = 0.0, amp = 1.0;
+    for (int i = 0; i < NOISE_MAX_OCTAVES; ++i) {
+        if (i >= n) break;
+        sum += amp * baseNoise(p, type, fadeMode);
+        p *= lacunarity;
+        amp *= persistence;
+    }
+    return sum;
+}
+\end{lstlisting}
+\texttt{fbm} divides by $\sum p^i$ for range normalization;
+\texttt{turbulence} sums absolute values. Domain warping evaluates three fBm
+fields at offset positions and displaces the input. The bump routine evaluates
+the fBm height at six neighbours and removes the normal component of the
+gradient as in \cref{eq:bump}. A separate 2D helper,
+\texttt{fbmGradientMagnitude}, visualizes gradient strength in the noise
+laboratory.
+
+\subsection{Materials}
+
+Most materials use object-space coordinates, so patterns stick to the moving
+surface. The brick material is a direct port of the earlier
+\texttt{brick\_texture()} shader and therefore keeps its world-space running-bond
+layout, so the mortar rows stay horizontal and continuous across the gallery
+wall. Lighting is Blinn--Phong with a directional key light, ambient term, a
+subtle blue sky fill, and an approximate sRGB output transform.
+
+\begin{itemize}
+  \item \textbf{Marble.} A turbulence field perturbs a sine band,
+        $\phi=3.5(x+0.35z)+8\,T(p)$. The band selects between warm white and a
+        dark vein through a narrow smoothstep; a fine fBm modulates the result.
+  \item \textbf{Wood.} Rings are $\rho=7\|(x,z)\|+2.5F(p)+0.35y$, warped by an
+        fBm that drifts slowly in time. A high-frequency stretched fBm adds
+        grain. Dark and light wood colours are mixed by the ring phase.
+  \item \textbf{Clouds.} An fBm, optionally domain-warped, is thresholded into
+        density and a second high-frequency fBm adds wisps. Time shifts the
+        third noise coordinate, so the cloud surface flows without geometry
+        changes.
+  \item \textbf{Stone.} A low-frequency fBm sets the base tone; a second fBm
+        field is thresholded near zero to create dark cracks.
+  \item \textbf{Brick.} The original brick texture is retained: a warm orange
+        base modulated by two fBm scales, dark running-bond mortar with a
+        per-row offset, and green moss patches on both faces and mortar. World
+        coordinates drive the mortar layout and a triplanar axis choice lets the
+        same material cover the gallery wall, the stone cube and the Demo~4
+        sphere without stretching.
+  \item \textbf{Raw noise} and \textbf{plain} materials are included for
+        inspection and for the ground plane.
+\end{itemize}
+
+\subsection{Terrain}
+
+The terrain vertex shader displaces a regular grid by
 \begin{equation}
-  r'(\theta)=-\frac{4h^2\cos\theta\sin\theta}{r(\theta)}.
+  h(x,z)=H\left(\tfrac12+0.85\,F_N(fx,fz)\right),
+  \label{eq:terrain}
 \end{equation}
-By the product rule,
-\begin{align}
-  \frac{dx}{d\theta}&=r'\cos k\theta-k\,r\sin k\theta,\\
-  \frac{dz}{d\theta}&=r'\sin k\theta+k\,r\cos k\theta.
-\end{align}
-With $\mathbf{e}_r=(\cos k\theta,0,\sin k\theta)$,
-$\mathbf{e}_\phi=(-\sin k\theta,0,\cos k\theta)$, $\mathbf{e}_y=(0,1,0)$,
-\begin{equation}
-  \mathbf{t}(\theta)=r'\,\mathbf{e}_r+k\,r\,\mathbf{e}_\phi-h\sin\theta\,\mathbf{e}_y .
-  \label{eq:t}
-\end{equation}
-Since $kr\ge kR>0$, $\mathbf{t}\neq\mathbf{0}$ for every $\theta$. The program
-evaluates this in \texttt{spiral\_derivative()}.
+blended with a ridged term $1-|F_N(1.7f(x,z))|$ for mountain-like structure.
+Normals are computed from central differences of the same height function;
+because the height is evaluated in the vertex shader, the mesh can be animated
+by shifting the noise input. The fragment shader colours by height and slope
+with water, sand, grass, dry grass, rock and snow bands, adds animated ripples
+and stronger specular highlights below the water level, and applies
+distance-based atmospheric fog. \Cref{fig:demos}(b) shows a typical frame.
 
-\subsection{Orthonormal camera basis (Q2b)}
+\subsection{Bump mapping and animation}
 
-Let $\mathbf{C}(\theta)$ be the camera position, $\mathbf{g}=-\mathbf{C}$ the gaze
-vector and $\mathbf{y}=(0,1,0)$. We build the basis $(\mathbf{u},\mathbf{v},\mathbf{w})$
-(camera right, up and backward axes) as follows.
+The bump demo evaluates the selected material and perturbs its normal with
+\cref{eq:bump}. Bump strength is adjustable, and a debug mode outputs
+$n'/2+1/2$ directly so the perturbation can be inspected without lighting.
+Animation has three forms: time as an extra noise coordinate (clouds and
+terrain), time-dependent warping, and slow object rotation. Because all
+patterns are functions of object-space position, animation reveals new detail
+rather than sliding a fixed texture.
+
+\subsection{Experiment harness and analysis tool}
+
+The harness in \texttt{src/experiment.cpp} renders one configuration per call
+into a fixed offscreen RGBA8 framebuffer whose size is independent of the
+window and of vertical sync. For each job it:
 \begin{enumerate}
-  \item $\mathbf{w}=-\mathbf{g}/\|\mathbf{g}\|=\mathbf{C}/\|\mathbf{C}\|$.
-  \item $\mathbf{u}$ must lie in the plane of $\mathbf{g}$ and $\mathbf{t}$ and be
-  perpendicular to $\mathbf{w}$, so $\mathbf{u}=\pm\mathbf{t}_\perp/\|\mathbf{t}_\perp\|$
-  with $\mathbf{t}_\perp=\mathbf{t}-(\mathbf{t}\cdot\mathbf{w})\mathbf{w}$.
-  \item $\mathbf{v}=\mathbf{w}\times\mathbf{u}$ is then perpendicular to that plane,
-  i.e.\ $\mathbf{v}=\pm\mathbf{n}/\|\mathbf{n}\|$ with
-  $\mathbf{n}=\mathbf{t}\times\mathbf{C}$. The two signs are the only freedom left,
-  and ``$\mathbf{v}$ as close as possible to $\mathbf{y}$'' selects the one with
-  $\mathbf{v}\cdot\mathbf{y}>0$.
+  \item sets noise type, fade, octaves, persistence, lacunarity, frequency and
+        the display scale;
+  \item draws the full-screen test quad for a warm-up period;
+  \item wraps a fixed number of timed draws in \texttt{GL\_TIME\_ELAPSED};
+  \item reads the result back and writes a binary PPM image;
+  \item computes RMSE against the reference image and writes one CSV row.
 \end{enumerate}
-Hence $\mathbf{v}=\mathbf{n}/\|\mathbf{n}\|$ (shown below to have $\mathbf{v}\cdot\mathbf{y}>0$
-always) and $\mathbf{u}=\mathbf{v}\times\mathbf{w}=-\mathbf{t}_\perp/\|\mathbf{t}_\perp\|$.
-In code, \texttt{updir = cross(-camPos, t)} $=\mathbf{n}$ is passed to
-\texttt{glm::lookAt(camPos, origin, updir)}, which builds exactly this frame (its
-right vector is $\mathbf{u}$ and its backward axis is $\mathbf{w}$). The schematic
-is in \cref{fig:frame}.
+The reference is the 12-octave image of the same type, persistence, frequency
+and fade. Both the test and the reference use the same fixed display scale
+$1.8/\sum_{i=0}^{11}p^i$, so a curve's contrast does not change with $N$ and
+the 8-bit output uses most of its range. The CSV columns are
+\texttt{image}, \texttt{type}, \texttt{persistence}, \texttt{frequency},
+\texttt{fade}, \texttt{octaves}, \texttt{resolution}, \texttt{frames},
+\texttt{gpu\_ms}, \texttt{rmse\_vs\_ref}, \texttt{mean} and
+\texttt{stddev}. The GPU time is the elapsed query result divided by the number
+of timed frames.
+
+The analyzer in \texttt{src/analyze.cpp} is a standalone C++ program with no
+OpenGL dependency. It reads P6 PPM images, subtracts the mean, applies a Hann
+window, zero-pads to the next power of two, and runs a radix-2 2D FFT. It bins
+the power spectrum radially (128 bins up to the Nyquist frequency $0.5$
+cycles/pixel) and angularly (72 bins for $0.02<r<0.45$), fits a log--log line
+to the radial spectrum between $0.01$ and $0.45$, and reports the slope
+together with an anisotropy estimate
+$(\max-\min)/(\max+\min)$ of the angular spectrum. In batch mode it writes
+\texttt{analysis/spectra.csv} for every image and can also export each radial
+profile. A separate mode computes RMSE between two same-sized images.
+
+\section{Experimental Method}\label{sec:method}
+
+\paragraph{Hardware and software.} All measurements were taken on a laptop with
+an NVIDIA GeForce RTX 3070 Ti Laptop GPU (driver 620.73.04, OpenGL 4.6
+context), an AMD Ryzen 9 6900HS CPU and 16 hardware threads, running Linux.
+The application requests an OpenGL 3.3 core context, so the results are
+representative of the stated API level even though the driver exposes a newer
+one.
+
+\paragraph{Runs.} Four sweeps produced 204 images in total:
+\begin{itemize}
+  \item \emph{Main sweep}: $256\times256$, 20 timed frames and 3 warm-up
+        frames, three noise types, $p\in\{0.3,0.5,0.7\}$, $N=1,\dots,12$,
+        base frequency $4$ and quintic fade, giving $3\cdot3\cdot12=108$
+        images. Cost, type comparison and the main spectral table use this
+        run.
+  \item \emph{Fade sweep}: Perlin, $p=0.5$, $f=4$, cubic and quintic, 24
+        images.
+  \item \emph{Frequency sweep}: Perlin, $p=0.5$, quintic,
+        $f\in\{2,4,8\}$, 36 images.
+  \item \emph{Non-aligned sweep}: $512\times512$, Perlin, $f=2.3$ (deliberately
+        not an integer multiple of the pixel grid), $p\in\{0.3,0.5,0.7\}$, 36
+        images. This run is used to measure convergence without the exact
+        aliasing-to-DC artifact described in Section~\ref{sec:results}.
+\end{itemize}
+Every one of the 204 images was also processed by the FFT analyzer.
+
+\paragraph{Reproducibility.} The viewer and analyzer are built with CMake; the
+exact commands are listed in Appendix~\ref{app:repro}. Each run is
+deterministic because the noise is a pure hash function of position and no
+random seed is used. Timer queries are the only source of run-to-run variation;
+the linear fits below are stable to well within a percent.
+
+\section{Results}\label{sec:results}
+
+\subsection{Qualitative results}
+
+\Cref{fig:demos} shows the four demos captured offscreen at $960\times640$. The
+material gallery combines marble, wood and clouds with the ported brick wall
+and a bump-mapped stone cube; the terrain shows the height/slope palette, water
+and fog; the noise laboratory displays an fBm colour ramp; and the bump demo
+shows a single material sphere with strong relief. The screenshots use the same
+shaders that are exercised by the experiments.
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{demo1.png}\\
+    {\small (a) Demo 1: materials, brick wall and bump-mapped stone}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{demo2.png}\\
+    {\small (b) Demo 2: fBm terrain}
+  \end{minipage}\\[4pt]
+  \begin{minipage}[t]{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{demo3.png}\\
+    {\small (c) Demo 3: noise laboratory (fBm colour ramp)}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{demo4.png}\\
+    {\small (d) Demo 4: bump mapping and animation}
+  \end{minipage}
+  \caption{The four interactive demos, captured at $960\times640$. Keys
+  \texttt{1}--\texttt{4} switch between them at run time.}
+  \Description{Four screenshots: material spheres in front of an orange brick
+  wall with a bump-mapped stone cube, a green terrain with water, a grayscale
+  fractal noise field in false colour, and a large sphere with strong
+  noise-driven surface relief.}
+  \label{fig:demos}
+\end{figure*}
+
+\subsection{Cost scaling}
+
+\Cref{tab:cost} lists GPU time and RMSE for selected octave counts, and
+\Cref{fig:cost} plots all twelve. The cost is strikingly linear. Least-squares
+fits over $N=1,\dots,12$ at $p=0.5$ give
+\begin{center}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Base noise & Intercept (ms) & Slope (ms/octave) & $R^2$ \\
+\midrule
+Value   & 0.00051 & 0.00118 & 0.99982 \\
+Perlin  & 0.00056 & 0.00260 & 0.99997 \\
+Simplex & 0.00163 & 0.00203 & 0.99752 \\
+\bottomrule
+\end{tabular}
+\end{center}
+At $N=12$ the measured times are $0.0146$, $0.0317$ and $0.0257$\,ms for value,
+Perlin and simplex respectively. Perlin is the most expensive per octave
+(about $2.2\times$ value and $1.3\times$ simplex), because it hashes a gradient
+and computes a dot product at each of the eight corners of a 3D cell. Simplex
+evaluates fewer weighted corners and no trilinear blend, so it lands between
+value and Perlin. The small positive intercept is the fixed full-screen draw and
+framebuffer overhead. The absolute times are small because the test image is a
+single full-screen fragment shader at $256^2$; the linear trend, not the
+absolute magnitude, is the transferable result.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{GPU time per frame and RMSE against the 12-octave reference at
+  $p=0.5$, $f=4$, quintic fade, $256^2$. Times in milliseconds.}
+  \label{tab:cost}
+  \begin{tabular}{@{}rcccccc@{}}
+    \toprule
+    & \multicolumn{2}{c}{Value} & \multicolumn{2}{c}{Perlin}
+    & \multicolumn{2}{c}{Simplex} \\
+    \cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+    $N$ & ms & RMSE & ms & RMSE & ms & RMSE \\
+    \midrule
+    1  & 0.0017 & 0.11571 & 0.0032 & 0.05623 & 0.0029 & 0.09875 \\
+    2  & 0.0029 & 0.05783 & 0.0058 & 0.02791 & 0.0054 & 0.04882 \\
+    4  & 0.0052 & 0.01232 & 0.0109 & 0.00716 & 0.0103 & 0.01191 \\
+    8  & 0.0099 & 0.00193 & 0.0214 & 0.00000 & 0.0179 & 0.00152 \\
+    12 & 0.0146 & 0.00000 & 0.0317 & 0.00000 & 0.0257 & 0.00000 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=0.6\linewidth,height=0.35\textheight,keepaspectratio]{3}
-  \caption{Camera coordinate frame relative to the world frame and a small part
-  of the spiral around the camera.}
-  \Description{Hand-drawn sketch of the camera axes u, v, w at a point on the spiral, relative to the world axes.}
-  \label{fig:frame}
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.98\linewidth, height=6.2cm,
+      xlabel={Octaves $N$}, ylabel={GPU time per frame (ms)},
+      xmin=1, xmax=12, ymin=0,
+      xtick={1,2,4,6,8,10,12},
+      grid=major, grid style={gray!25},
+      legend pos=north west, legend cell align=left,
+      tick label style={font=\small}, label style={font=\small},
+      legend style={font=\small}
+    ]
+      \addplot[blue!70!black, mark=*, mark size=1.5pt]
+        coordinates {(1,0.00170) (2,0.00290) (3,0.00400) (4,0.00520)
+        (5,0.00630) (6,0.00770) (7,0.00880) (8,0.00990) (9,0.01110)
+        (10,0.01230) (11,0.01350) (12,0.01460)};
+      \addplot[red!75!black, mark=square*, mark size=1.4pt]
+        coordinates {(1,0.00320) (2,0.00580) (3,0.00830) (4,0.01090)
+        (5,0.01350) (6,0.01620) (7,0.01870) (8,0.02140) (9,0.02400)
+        (10,0.02660) (11,0.02910) (12,0.03170)};
+      \addplot[green!45!black, mark=triangle*, mark size=1.7pt]
+        coordinates {(1,0.00290) (2,0.00540) (3,0.00780) (4,0.01030)
+        (5,0.01220) (6,0.01410) (7,0.01600) (8,0.01790) (9,0.01980)
+        (10,0.02170) (11,0.02370) (12,0.02570)};
+      \legend{Value, Perlin, Simplex}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{GPU time versus octave count at $p=0.5$, $f=4$, $256^2$. All three
+  curves are linear; fitted slopes are 0.00118, 0.00260 and 0.00203\,ms per
+  octave for value, Perlin and simplex.}
+  \Description{Three nearly straight lines of GPU time against octave count;
+  Perlin is highest, simplex next, value lowest.}
+  \label{fig:cost}
 \end{figure}
 
-\begin{proposition}\label{prop:nondeg}
-For $R>0$ and integer $k\ge1$, $\mathbf{n}=\mathbf{t}\times\mathbf{C}$ is nonzero
-for every $\theta$, $\{\mathbf{u},\mathbf{v},\mathbf{w}\}$ is an orthonormal basis,
-and $\mathbf{v}\cdot\mathbf{y}>0$.
-\end{proposition}
+\subsection{Convergence with octaves and persistence}
 
-\begin{proof}
-Write $\mathbf{C}=r\,\mathbf{e}_r+y\,\mathbf{e}_y$ with $y=h\cos\theta$, and
-use \cref{eq:t} with $y'=-h\sin\theta$. The cross products of the cylindrical
-basis are $\mathbf{e}_r\times\mathbf{e}_\phi=-\mathbf{e}_y$,
-$\mathbf{e}_r\times\mathbf{e}_y=\mathbf{e}_\phi$ and
-$\mathbf{e}_y\times\mathbf{e}_\phi=\mathbf{e}_r$. Expanding,
-\begin{equation}
-  \mathbf{n}=-k\,r\,y\;\mathbf{e}_r-(r\,y'-y\,r')\,\mathbf{e}_\phi+k\,r^2\,\mathbf{e}_y .
-  \label{eq:n}
-\end{equation}
-The $\mathbf{e}_y$ component is $kr^2\ge kR^2>0$, so $\|\mathbf{n}\|\ge kR^2>0$
-for all $\theta$; hence $\mathbf{C}$ and $\mathbf{t}$ are never parallel and
-$\mathbf{t}_\perp\neq\mathbf{0}$. Since $\mathbf{n}\perp\mathbf{C}$ and
-$\mathbf{n}\perp\mathbf{t}$, $\mathbf{v}=\mathbf{n}/\|\mathbf{n}\|$ is a unit
-vector orthogonal to $\mathbf{w}$ and $\mathbf{u}$, and $\mathbf{u}=\mathbf{v}\times\mathbf{w}$
-completes a right-handed orthonormal basis. Finally
-$\mathbf{v}\cdot\mathbf{y}=kr^2/\|\mathbf{n}\|>0$.
-\end{proof}
+\Cref{tab:convergence} and \Cref{fig:rmse} use the non-aligned $512^2$,
+$f=2.3$ run. For $p=0.5$ the RMSE falls from $0.0556$ at $N=1$ to $0.00717$ at
+$N=4$, $0.00236$ at $N=6$, and $3.90\times10^{-4}$ at $N=11$: each early octave
+roughly halves the error, and the tail improves more slowly. The residual at
+$N=11$ is consistent with the amplitude of the omitted 12th octave. For
+$p=0.3$ the high octaves are strongly damped, so the error falls faster and
+reaches $2.9\times10^{-5}$ by $N=11$; for $p=0.7$ the tail carries more energy
+and the residual is still $1.93\times10^{-3}$ at $N=11$. Persistence therefore
+controls not only the look but also how quickly the finite sum becomes
+perceptually complete.
 
-\subsection{Smoothness (Q2c)}
+\begin{table}[t]
+  \centering
+  \small
+  \caption{RMSE against the 12-octave reference for Perlin noise as octave
+  count grows, at $512^2$, $f=2.3$, quintic fade. Lower error is better.}
+  \label{tab:convergence}
+  \begin{tabular}{@{}rccc@{}}
+    \toprule
+    $N$ & $p=0.3$ & $p=0.5$ & $p=0.7$ \\
+    \midrule
+    1  & 0.04231 & 0.05564 & 0.05767 \\
+    2  & 0.01283 & 0.02795 & 0.04046 \\
+    3  & 0.00415 & 0.01407 & 0.02837 \\
+    4  & 0.00192 & 0.00717 & 0.01987 \\
+    5  & 0.00105 & 0.00384 & 0.01394 \\
+    6  & 0.00058 & 0.00236 & 0.00980 \\
+    8  & 0.00017 & 0.00118 & 0.00490 \\
+    10 & 0.00005 & 0.00058 & 0.00258 \\
+    11 & 0.00003 & 0.00039 & 0.00193 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
-By \cref{eq:n}, $\mathbf{n}$ is a smooth, $2\pi$-periodic function of $\theta$
-that never vanishes, so $\mathbf{v}$, $\mathbf{w}$ and $\mathbf{u}$ vary
-continuously, including at the loop closure $\theta=2\pi\to0$. Because
-$\mathbf{v}\cdot\mathbf{y}>0$ for every $\theta$, the sign choice is the same
-everywhere and the camera stays upright, so no flipping is needed or performed.
-The animation is therefore smooth. The remaining visible effect is fast rotation
-about the $Y$ axis, since the camera makes $k$ turns around it per period, and
-the image is rolled relative to Task~1 because $\mathbf{v}$ is tied to the
-tangent rather than to $\mathbf{y}$.
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.98\linewidth, height=6.2cm,
+      xlabel={Octaves $N$}, ylabel={RMSE vs.\ 12-octave reference},
+      xmin=1, xmax=11, ymode=log, ymin=2e-5, ymax=0.1,
+      xtick={1,2,3,4,5,6,7,8,9,10,11},
+      grid=major, grid style={gray!25},
+      legend pos=south west, legend cell align=left,
+      tick label style={font=\small}, label style={font=\small},
+      legend style={font=\small}
+    ]
+      \addplot[blue!70!black, mark=*, mark size=1.5pt]
+        coordinates {(1,0.042310) (2,0.012826) (3,0.004148) (4,0.001915)
+        (5,0.001047) (6,0.000580) (7,0.000317) (8,0.000174)
+        (9,0.000097) (10,0.000050) (11,0.000029)};
+      \addplot[red!75!black, mark=square*, mark size=1.4pt]
+        coordinates {(1,0.055640) (2,0.027948) (3,0.014069) (4,0.007166)
+        (5,0.003845) (6,0.002362) (7,0.001664) (8,0.001175)
+        (9,0.000825) (10,0.000582) (11,0.000390)};
+      \addplot[green!45!black, mark=triangle*, mark size=1.7pt]
+        coordinates {(1,0.057665) (2,0.040462) (3,0.028373) (4,0.019867)
+        (5,0.013939) (6,0.009803) (7,0.006910) (8,0.004901)
+        (9,0.003510) (10,0.002576) (11,0.001931)};
+      \legend{$p=0.3$, $p=0.5$, $p=0.7$}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{RMSE versus octave count on a logarithmic axis for Perlin noise,
+  $512^2$, $f=2.3$. Lower persistence converges faster; $p=0.7$ still has a
+  visible tail at $N=11$.}
+  \Description{Three decreasing curves on a logarithmic vertical axis; the
+  p=0.3 curve falls fastest and the p=0.7 curve slowest.}
+  \label{fig:rmse}
+\end{figure}
 
-\paragraph{Issue encountered.} An earlier version of our code chose the sign of
-the up vector by testing the $Y$ component of the camera's right vector, negating
-the up vector when it was positive. From \cref{eq:n}, that component is
-$u_y=hR^2\sin\theta/(\|\mathbf{C}\|\|\mathbf{n}\|)$, which changes sign at
-$\theta=0$ and $\theta=\pi$. The test therefore reversed the up vector at these
-two points: a $180^\circ$ roll jump twice per loop (numerically $179.9^\circ$
-between samples $0.02^\circ$ apart, versus an average of $0.88^\circ$ between
-consecutive frames), with the camera upside-down for $\theta\in(0,\pi)$. The
-camera basis itself was never degenerate; only the sign normalisation was at
-fault. Testing $\mathbf{v}\cdot\mathbf{y}$ instead, or equivalently dropping the
-test (it never triggers by Proposition~\ref{prop:nondeg}), removes the problem.
+\paragraph{An aliasing floor.} In the aligned $256^2$, $f=4$ main sweep, every
+persistence becomes byte-identical to its reference at $N=5$ (for $p=0.5$ the
+RMSE is $0.00716$ at $N=4$ and exactly $0$ at $N=5$). This is not evidence that
+octaves 5--12 are useless: at this scale octave $i=4$ already has one noise
+lattice cell per output pixel, so it and all higher octaves are sampled at or
+beyond Nyquist. Because the frequencies are exact powers of two and the samples
+sit on pixel centres, those octaves collapse to an almost constant offset.
+Changing the base frequency to $2.3$ in the $512^2$ run breaks the alignment
+and restores a meaningful tail. The aligned result is therefore a useful
+demonstration of aliasing: octaves above the pixel Nyquist limit add bias and
+shimmer under motion rather than detail.
 
-\section{Animations}
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[t]{0.235\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{converge_N01.png}\\
+    {\scriptsize $N=1$}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.235\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{converge_N02.png}\\
+    {\scriptsize $N=2$}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.235\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{converge_N04.png}\\
+    {\scriptsize $N=4$}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.235\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{converge_N12.png}\\
+    {\scriptsize $N=12$}
+  \end{minipage}
+  \caption{Perlin fBm at $p=0.5$, $f=4$, $256^2$ for increasing octave count.
+  At this aligned resolution $N\ge5$ is byte-identical to the $N=12$ reference,
+  illustrating the Nyquist limit discussed in the text.}
+  \Description{Four square grayscale noise images with progressively finer
+  detail; the last two look identical.}
+  \label{fig:converge}
+\end{figure}
 
-The recordings of the three animations (perspective, orthographic, and the
-tangent-based camera of Task~2) are included as \texttt{.mp4} files in the code
-folder of the submission.
+\subsection{Noise type comparison}
 
+\Cref{tab:cost} already shows that Perlin converges fastest under the RMSE
+metric: at $N=1$ its error is $0.056$ versus $0.099$ for simplex and $0.116$ for
+value, and at $N=4$ the ordering is the same. The spectral measurements in
+\Cref{tab:spectra} explain the visual differences. At $N=12$ and $p=0.5$ the
+radial falloff exponents are $3.75$ (value), $3.34$ (Perlin) and $2.70$
+(simplex); value noise is the most anisotropic ($0.875$), Perlin is
+intermediate ($0.788$), and simplex is the most isotropic ($0.477$). The
+output standard deviation at $p=0.5$ is $0.232$ for value, $0.198$ for simplex
+and $0.112$ for Perlin. These numbers match the qualitative expectation: value
+noise has blocky, axis-aligned structure; gradient noise is smoother; simplex
+noise spreads energy more evenly in direction.
 
-\begin{thebibliography}{6}
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Radial spectral slope (log--log fit), angular anisotropy and mean
+  power at $N=12$, $f=4$, quintic fade, $256^2$. A more negative slope means a
+  steeper falloff; a larger anisotropy means a more direction-dependent
+  spectrum.}
+  \label{tab:spectra}
+  \begin{tabular}{@{}llccc@{}}
+    \toprule
+    Type & $p$ & Slope & Anisotropy & Mean power \\
+    \midrule
+    Value   & 0.3 & $-4.927$ & 0.919 & 0.01251 \\
+    Value   & 0.5 & $-3.754$ & 0.875 & 0.00819 \\
+    Value   & 0.7 & $-2.706$ & 0.763 & 0.00448 \\
+    \addlinespace
+    Perlin  & 0.3 & $-4.608$ & 0.848 & 0.00291 \\
+    Perlin  & 0.5 & $-3.342$ & 0.788 & 0.00178 \\
+    Perlin  & 0.7 & $-2.440$ & 0.680 & 0.00095 \\
+    \addlinespace
+    Simplex & 0.3 & $-3.746$ & 0.510 & 0.00883 \\
+    Simplex & 0.5 & $-2.696$ & 0.477 & 0.00548 \\
+    Simplex & 0.7 & $-1.890$ & 0.423 & 0.00295 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Persistence and spectral falloff}
+
+Persistence has a clear and monotone effect on the spectrum
+(\Cref{fig:slope}). For Perlin noise the falloff exponent changes from $4.61$
+at $p=0.3$ to $3.34$ at $p=0.5$ and $2.44$ at $p=0.7$; value noise moves from
+$4.93$ to $2.71$ and simplex from $3.75$ to $1.89$ over the same range. Lower
+persistence concentrates energy in the base octave, producing higher contrast
+(standard deviation $0.142$ at $p=0.3$ versus $0.082$ at $p=0.7$ for Perlin)
+and a steeper falloff. Higher persistence spreads energy across octaves,
+flattening the spectrum and reducing large-scale contrast. \Cref{fig:radial}
+shows the same trend directly in the normalized radial spectra: the $p=0.3$
+curve drops fastest with frequency and the $p=0.7$ curve is the flattest.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.98\linewidth, height=5.8cm,
+      xlabel={Persistence $p$}, ylabel={Spectral falloff $|s|$},
+      xmin=0.25, xmax=0.75, ymin=1.4, ymax=5.2,
+      xtick={0.3,0.5,0.7},
+      grid=major, grid style={gray!25},
+      legend pos=north east, legend cell align=left,
+      tick label style={font=\small}, label style={font=\small},
+      legend style={font=\small}
+    ]
+      \addplot[blue!70!black, mark=*, mark size=2pt]
+        coordinates {(0.3,4.927) (0.5,3.754) (0.7,2.706)};
+      \addplot[red!75!black, mark=square*, mark size=2pt]
+        coordinates {(0.3,4.608) (0.5,3.342) (0.7,2.440)};
+      \addplot[green!45!black, mark=triangle*, mark size=2.2pt]
+        coordinates {(0.3,3.746) (0.5,2.696) (0.7,1.890)};
+      \legend{Value, Perlin, Simplex}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Spectral falloff magnitude versus persistence at $N=12$, $f=4$.
+  Increasing $p$ flattens the spectrum for every base noise; value is steepest
+  and simplex shallowest at every $p$.}
+  \Description{Three decreasing lines of spectral falloff magnitude against
+  persistence, with value highest and simplex lowest.}
+  \label{fig:slope}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.98\linewidth, height=6.0cm,
+      xlabel={Normalized radial frequency}, ylabel={Normalized power},
+      xmode=log, ymode=log, xmin=0.015, xmax=0.5, ymin=1e-7, ymax=0.2,
+      grid=major, grid style={gray!25},
+      legend pos=south west, legend cell align=left,
+      tick label style={font=\small}, label style={font=\small},
+      legend style={font=\small}
+    ]
+      \addplot[blue!70!black, mark=*, mark size=1.2pt]
+        coordinates {(0.017578,0.04161657) (0.033203,0.11141955)
+        (0.048828,0.04930737) (0.064453,0.01146703) (0.080078,0.00222680)
+        (0.095703,0.00169307) (0.111328,0.00074969) (0.126953,0.00029368)
+        (0.142578,0.00011871) (0.158203,0.00005544) (0.173828,0.00005170)
+        (0.189453,0.00003560) (0.205078,0.00002509) (0.220703,0.00001855)
+        (0.236328,0.00001420) (0.251953,0.00000709) (0.267578,0.00000440)
+        (0.283203,0.00000228) (0.298828,0.00000152) (0.314453,0.00000123)
+        (0.330078,0.00000114) (0.345703,0.00000124) (0.361328,0.00000103)
+        (0.376953,0.00000084) (0.392578,0.00000102) (0.408203,0.00000073)
+        (0.423828,0.00000071) (0.439453,0.00000064) (0.455078,0.00000056)
+        (0.470703,0.00000054) (0.486328,0.00000050)};
+      \addplot[red!75!black, mark=square*, mark size=1.1pt]
+        coordinates {(0.017578,0.03970216) (0.033203,0.10355114)
+        (0.048828,0.04662122) (0.064453,0.01633954) (0.080078,0.00525177)
+        (0.095703,0.00378538) (0.111328,0.00227371) (0.126953,0.00100426)
+        (0.142578,0.00055452) (0.158203,0.00035123) (0.173828,0.00035615)
+        (0.189453,0.00022497) (0.205078,0.00016736) (0.220703,0.00014360)
+        (0.236328,0.00012250) (0.251953,0.00006561) (0.267578,0.00004876)
+        (0.283203,0.00003152) (0.298828,0.00002481) (0.314453,0.00002281)
+        (0.330078,0.00002257) (0.345703,0.00002416) (0.361328,0.00001867)
+        (0.376953,0.00001700) (0.392578,0.00002094) (0.408203,0.00001539)
+        (0.423828,0.00001470) (0.439453,0.00001460) (0.455078,0.00001357)
+        (0.470703,0.00001306) (0.486328,0.00001184)};
+      \addplot[green!45!black, mark=triangle*, mark size=1.4pt]
+        coordinates {(0.017578,0.03584557) (0.033203,0.09131362)
+        (0.048828,0.04316084) (0.064453,0.02206801) (0.080078,0.00908846)
+        (0.095703,0.00655071) (0.111328,0.00470918) (0.126953,0.00247579)
+        (0.142578,0.00158424) (0.158203,0.00118317) (0.173828,0.00125984)
+        (0.189453,0.00078131) (0.205078,0.00061514) (0.220703,0.00056584)
+        (0.236328,0.00052321) (0.251953,0.00032686) (0.267578,0.00027196)
+        (0.283203,0.00019988) (0.298828,0.00017899) (0.314453,0.00017019)
+        (0.330078,0.00017150) (0.345703,0.00018611) (0.361328,0.00014171)
+        (0.376953,0.00013799) (0.392578,0.00017029) (0.408203,0.00013281)
+        (0.423828,0.00012251) (0.439453,0.00012513) (0.455078,0.00011358)
+        (0.470703,0.00011569) (0.486328,0.00010816)};
+      \legend{$p=0.3$, $p=0.5$, $p=0.7$}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Normalized radial power spectra of Perlin fBm at $N=12$, $f=4$,
+  for three persistences. The $p=0.3$ curve falls fastest and the $p=0.7$
+  curve is flattest, matching the fitted slopes of $-4.61$, $-3.34$ and
+  $-2.44$.}
+  \Description{Three decreasing curves on log-log axes; the lowest-persistence
+  curve is steepest and the highest-persistence curve is flattest.}
+  \label{fig:radial}
+\end{figure}
+
+\subsection{Fade curve}
+
+\Cref{tab:fade} compares cubic and quintic fade for Perlin noise at $p=0.5$.
+The two are close in still images, as expected because both produce smooth
+fields; the quintic is specifically designed to remove second-derivative
+discontinuities that the cubic leaves at cell boundaries. The cubic run has a
+slightly lower RMSE at low $N$ ($0.0551$ versus $0.0562$ at $N=1$) but a
+steeper measured radial slope ($3.42$ versus $3.34$) and higher angular
+anisotropy ($0.833$ versus $0.788$), consistent with more energy at
+grid-aligned high frequencies. The GPU-time difference ($0.0311$ versus
+$0.0318$\,ms at $N=12$) is within run-to-run noise. The visual benefit of the
+quintic fade is expected to appear mainly under bump mapping and animation,
+where derivative discontinuities become visible along cell edges.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Cubic versus quintic fade for Perlin fBm at $p=0.5$, $f=4$,
+  $256^2$. Each curve is compared with its own 12-octave reference.}
+  \label{tab:fade}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    Quantity & Cubic fade & Quintic fade \\
+    \midrule
+    RMSE, $N=1$ & 0.05508 & 0.05623 \\
+    RMSE, $N=2$ & 0.02732 & 0.02792 \\
+    RMSE, $N=3$ & 0.01367 & 0.01402 \\
+    RMSE, $N=4$ & 0.007145 & 0.007157 \\
+    \addlinespace
+    Spectral slope, $N=12$ & $-3.423$ & $-3.342$ \\
+    Anisotropy, $N=12$ & 0.833 & 0.788 \\
+    GPU time, $N=12$ (ms) & 0.0311 & 0.0318 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Base frequency}
+
+\Cref{tab:frequency} shows that the base frequency controls how quickly the
+octave sum reaches the pixel Nyquist limit, and also shifts the measured
+spectrum. With $f=8$ the aligned run is already at the Nyquist limit at $N=4$;
+with $f=4$ the limit is reached at $N=5$; with $f=2$ it is reached at $N=6$.
+At $N=12$ the fitted slopes are $3.81$ ($f=2$), $3.34$ ($f=4$) and $2.30$
+($f=8$), while the anisotropy falls from $0.949$ to $0.788$ to $0.502$. Moving
+energy toward high frequencies makes the fixed fit band flatter and reduces the
+dominance of low-frequency directionality. This is a useful methodological
+caution: the spectral slope is a function of both persistence and band
+placement, so comparisons must be made at fixed base frequency.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Base-frequency sweep for Perlin noise, $p=0.5$, quintic fade,
+  $256^2$. RMSE reaches the aligned Nyquist floor at a lower $N$ when the base
+  frequency is higher.}
+  \label{tab:frequency}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    Quantity & $f=2$ & $f=4$ & $f=8$ \\
+    \midrule
+    RMSE, $N=1$ & 0.05607 & 0.05623 & 0.05578 \\
+    RMSE, $N=2$ & 0.02814 & 0.02792 & 0.02789 \\
+    RMSE, $N=3$ & 0.01403 & 0.01402 & 0.01407 \\
+    RMSE, $N=4$ & 0.007147 & 0.007157 & 0.00000 \\
+    RMSE, $N=5$ & 0.003830 & 0.00000 & 0.00000 \\
+    \addlinespace
+    Spectral slope, $N=12$ & $-3.805$ & $-3.342$ & $-2.300$ \\
+    Anisotropy, $N=12$ & 0.949 & 0.788 & 0.502 \\
+    GPU time, $N=12$ (ms) & 0.0318 & 0.0317 & 0.0318 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Discussion and Limitations}\label{sec:discussion}
+
+\paragraph{Quantization and the convergence floor.}
+The experiment exports 8-bit PPM images. Once the remaining octaves change
+pixels by less than one least-significant bit, RMSE reaches zero even though the
+underlying floating-point images still differ. The non-aligned run softens the
+effect but does not remove it; a float or half-float export would be needed to
+measure the last few octaves precisely. This is why the $N=11$ residual is
+larger for high persistence: the omitted octave still moves pixel values by
+more than a quantization step.
+
+\paragraph{Aliasing.}
+The implementation evaluates exactly $N$ octaves at every sample and does not
+band-limit by pixel footprint. The aligned sweep demonstrates the resulting
+Nyquist collapse very clearly: octaves beyond one cell per pixel become an
+almost constant offset in a still image, and would shimmer under motion. A
+practical renderer should fade octaves whose frequency exceeds the local pixel
+footprint, for example using screen-space derivatives or a distance-based
+level-of-detail. This is also the reason the terrain and material demos can
+show high-frequency sparkle at grazing angles.
+
+\paragraph{Hash and gradient sets.}
+The integer hash replaces Perlin's permutation table and has no visible
+repetition at the scales used here, but it is not a drop-in replacement for
+every application: the hash period and the fixed 8/12-direction gradient sets
+introduce statistical differences from the original construction. Simplex
+noise ignores the fade mode because it is smooth by construction, so the fade
+sweep applies only to value and gradient noise.
+
+\paragraph{Timing.}
+Each job uses one timer query around 20 draws, which is enough to make the
+linear trend unambiguous ($R^2\ge0.997$) but not enough to resolve
+sub-microsecond differences between fade modes. Absolute times are also
+specific to the GPU, driver and full-screen shader; they should be read as
+relative costs. GPU clock variation was not explicitly controlled.
+
+\paragraph{Anisotropy metric.}
+The angular spectrum is a coarse summary: it mixes the intrinsic anisotropy of
+the noise with the square image boundary and with low-power high-frequency bins.
+We therefore use it only to rank the three base noises and to compare
+persistence values, not as an absolute measure of visual directionality.
+
+\paragraph{Other simplifications.}
+Terrain normals use five height evaluations per vertex rather than analytic
+derivatives; a production implementation would share work or precompute a
+normal map. Domain warping is optional and is not part of the timed experiment.
+The non-brick materials use object-space 3D noise, which avoids seams but
+stretches if the model is non-uniformly scaled. The brick material instead uses
+world-space coordinates and a triplanar axis choice; this keeps the mortar
+layout stable on the wall but introduces a visible projection switch at cube
+edges, where two faces meet.
+
+\section{Conclusion and Future Work}\label{sec:conclusion}
+
+We implemented the full Perlin image-synthesizer pipeline on the GPU: value,
+gradient and simplex noise with cubic and quintic fade, fBm, turbulence,
+domain warping, five materials including the earlier brick texture, a shaded
+fBm terrain, and noise-driven bump mapping with animation. The interactive
+viewer exposes four demos selected with the number keys, and the experiment
+harness makes the implementation measurable rather than merely visual. Across 204 configurations we established
+three main results:
+
+\begin{enumerate}
+  \item GPU cost is linear in octave count, with fitted slopes of
+        $0.00118$, $0.00260$ and $0.00203$\,ms per octave for value, Perlin and
+        simplex at $256^2$ ($R^2\ge0.997$).
+  \item RMSE against a 12-octave reference falls roughly by the persistence
+        factor per added octave; at $p=0.5$ it drops from $0.056$ at $N=1$ to
+        $0.0024$ at $N=6$ and $3.9\times10^{-4}$ at $N=11$. The convergence
+        floor is set by 8-bit output and, in the aligned run, by the pixel
+        Nyquist limit.
+  \item Persistence controls the radial spectral slope (Perlin: $-4.61$ at
+        $p=0.3$ to $-2.44$ at $p=0.7$), while the base noise controls
+        isotropy: simplex is least anisotropic, value most.
+\end{enumerate}
+
+Future work includes automatic per-pixel band-limiting of octaves, analytic
+gradients for the terrain, erosion-like derivative-based terrain, HDR export
+so the last octaves can be measured without quantization, and a temporal
+analysis of shimmer under camera motion. The harness and analyzer are general
+enough to evaluate those extensions with the same methodology.
+
+\begin{thebibliography}{9}
+
+\bibitem[Perlin(1985)]{perlin1985}
+Ken Perlin.
+\newblock An Image Synthesizer.
+\newblock \emph{Computer Graphics (SIGGRAPH '85)} 19, 3 (1985), 287--296.
+\newblock \url{https://doi.org/10.1145/325334.325247}
+
+\bibitem[Perlin(2002)]{perlin2002}
+Ken Perlin.
+\newblock Improving Noise.
+\newblock \emph{ACM Transactions on Graphics (SIGGRAPH '02)} 21, 3 (2002),
+681--682.
+
+\bibitem[Quilez]{iq}
+Inigo Quilez.
+\newblock Articles on procedural graphics.
+\newblock \url{https://iquilezles.org/articles/}
+
+\bibitem[Gustavson]{gustavson}
+Stefan Gustavson.
+\newblock Simplex noise demystified.
+\newblock Technical report, Link\"oping University, 2005.
+
+\bibitem[Khronos]{khronos}
+Khronos Group.
+\newblock OpenGL: Rendering Pipeline Overview.
+\newblock \url{https://www.khronos.org/opengl/wiki/Rendering_Pipeline_Overview}
+
+\bibitem[GLFW]{glfw}
+GLFW.
+\newblock Window, input and context API.
+\newblock \url{https://www.glfw.org/documentation.html}
+
+\bibitem[GLM]{glm}
+G-Truc Creation.
+\newblock OpenGL Mathematics (GLM).
+\newblock \url{https://github.com/g-truc/glm}
+
+\bibitem[ImGui]{imgui}
+Omar Cornut.
+\newblock Dear ImGui.
+\newblock \url{https://github.com/ocornut/imgui}
 
 \bibitem[LearnOpenGL]{learnopengl}
-\emph{LearnOpenGL Shaders}.
-\newblock Accessed via \url{https://learnopengl.com/Getting-started/Shaders}.
-
-\bibitem[OpenGL]{opengldoc}
-OpenGL: \emph{Official Documentation}.
-\newblock Accessed via \url{https://www.opengl.org/documentation/}.
-
-\bibitem[Khronos]{khronosgl}
-Khronos OpenGL Wiki: \emph{Rendering Pipeline Overview}.
-\newblock Accessed via \url{https://www.khronos.org/opengl/wiki/Rendering_Pipeline_Overview}.
-
-\bibitem[GLFW]{glfwdoc}
-GLFW: \emph{Documentation}.
-\newblock Accessed via \url{https://www.glfw.org/documentation.html}.
-
-\bibitem[docs.gl]{docsgl}
-docs.gl: \emph{OpenGL API Reference}.
-\newblock Accessed via \url{https://docs.gl}.
+Joey de Vries.
+\newblock LearnOpenGL: Shaders and lighting.
+\newblock \url{https://learnopengl.com/}
 
 \end{thebibliography}
+
+\appendix
+
+\section{Reproducibility}\label{app:repro}
+
+The project builds with CMake and produces two binaries:
+\texttt{Project} (viewer and experiment harness) and \texttt{noise\_analysis}
+(standalone FFT/RMSE tool).
+
+\begin{lstlisting}[language=bash]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j
+
+# Interactive viewer; press 1..4 to switch demos.
+./Project
+
+# Main sweep used for Tables 1 and 3 and Figures 2 and 3.
+./Project --experiment experiments/main --resolution 256 \
+  --frames 20 --warmup 3 --types 0,1,2 \
+  --persistences 0.3,0.5,0.7 --frequencies 4 --fades 0 \
+  --max-octaves 12
+
+# Non-aligned convergence sweep used for Table 2 and Figure 4.
+./Project --experiment experiments/nonaligned --resolution 512 \
+  --frames 10 --warmup 2 --types 1 \
+  --persistences 0.3,0.5,0.7 --frequencies 2.3 --fades 0 \
+  --max-octaves 12
+
+# FFT analysis of every exported image.
+./noise_analysis --batch experiments/main
+
+# Single image with radial and angular profiles plus RMSE.
+./noise_analysis image.ppm --radial radial.csv --angular angular.csv \
+  --rmse reference.ppm
+
+# Offscreen demo captures.
+./Project --demo 1 --screenshot figures/demo1.ppm \
+  --width 1600 --height 1000 --render-frames 3
+\end{lstlisting}
+
+The analysis tool writes \texttt{spectra.csv} under
+\texttt{experiments/main/analysis/} and optional radial profiles under the
+directory passed to \texttt{--radial-dir}. The viewer's experiment panel offers
+the same sweeps interactively, one configuration per UI frame, with a progress
+bar and a cancel button.
 
 \end{document}

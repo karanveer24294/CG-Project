@@ -2,7 +2,13 @@
 /build/
 /cmake-build-*/
 /Project
+/noise_analysis
 /Assignment02
+
+# Generated experiment data and screenshots
+/experiments/
+/screenshots/
+/figures/
 *.o
 *.obj
 *.a
