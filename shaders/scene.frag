@@ -207,6 +207,11 @@ vec3 brickColor(vec3 worldPos, vec3 n) {
     return finalCol;
 }
 
+vec3 treeLeafColor(vec3 p) {
+    float n = fbm(p * 0.8, 4, 0.5, 2.0, uNoiseType, uFadeMode);
+    return mix(vec3(0.10, 0.28, 0.08), vec3(0.20, 0.45, 0.12), clamp(0.5 + 0.5 * n, 0.0, 1.0));
+}
+
 vec3 materialColor(vec3 p, vec3 n) {
     if (uMaterial == 0) return marbleColor(p);
     if (uMaterial == 1) return woodColor(p);
@@ -214,6 +219,8 @@ vec3 materialColor(vec3 p, vec3 n) {
     if (uMaterial == 3) return stoneColor(p);
     if (uMaterial == 4) return rawNoiseColor(p);
     if (uMaterial == 6) return brickColor(fWorldPos, n);
+    if (uMaterial == 7) return vec3(0.28, 0.16, 0.10);
+    if (uMaterial == 8) return treeLeafColor(p);
     return plainColor();
 }
 

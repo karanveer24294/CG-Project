@@ -24,18 +24,19 @@ uniform vec3  uSkyColor;
 
 vec3 terrainPalette(float h, float slope) {
     vec3 water = vec3(0.035, 0.17, 0.30);
-    vec3 sand  = vec3(0.68, 0.62, 0.43);
-    vec3 grass = vec3(0.13, 0.34, 0.09);
+    vec3 sand  = vec3(0.70, 0.64, 0.44);
+    vec3 grass = vec3(0.13, 0.36, 0.10);
     vec3 dry   = vec3(0.34, 0.38, 0.14);
-    vec3 rock  = vec3(0.30, 0.28, 0.26);
+    vec3 rock  = vec3(0.34, 0.31, 0.28);
     vec3 snow  = vec3(0.93, 0.95, 0.99);
 
     float steepness = 1.0 - slope;
 
     vec3 c = grass;
-    c = mix(c, dry, smoothstep(0.42, 0.66, h));
-    c = mix(c, rock, smoothstep(0.40, 0.78, steepness));
-    c = mix(c, snow, smoothstep(0.72, 0.93, h) * smoothstep(0.35, 0.75, slope));
+    c = mix(c, dry, smoothstep(0.55, 0.78, h));
+    c = mix(c, rock, smoothstep(0.45, 0.82, steepness));
+    // Snow line moved up: only the highest flat peaks get snow.
+    c = mix(c, snow, smoothstep(0.88, 1.05, h) * smoothstep(0.40, 0.80, slope));
     c = mix(sand, c, smoothstep(uWaterLevel, uWaterLevel + 0.07, h));
     c = mix(water, c, smoothstep(uWaterLevel - 0.003, uWaterLevel + 0.003, h));
     return c;

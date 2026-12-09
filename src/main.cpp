@@ -62,6 +62,19 @@ struct AppState {
     float waterLevel = 0.28f;
     float terrainSize = 24.0f;
 
+    // ShaderToy-reference terrain FBM weights (6 layers)
+    float terrainOpt[6] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    int terrainFbmLayers = 6;
+
+    // Trees
+    bool showTrees = true;
+    float treeDensity = 0.45f;    // forest mask threshold (higher = fewer trees)
+    float treeSpacing = 3.0f;
+    float treeScale = 1.0f;
+    float treeNoiseScale = 0.25f; // forest mask noise frequency
+    int treeFbmLayers = 3;
+    float treeFbmStrength = 0.35f; // extra FBM-driven size/height variation
+
     int labMode = 1;              // 0 raw, 1 fBm, 2 turbulence, 3 warp, 4 gradient, 5 colour
     float viewScale = 2.0f;
     bool rotateObjects = true;
@@ -198,6 +211,68 @@ void setTerrainUniforms(GLuint program, const AppState& state,
     setFloat(program, "uTerrainSize", state.terrainSize);
     setFloat(program, "uWaterLevel", state.waterLevel);
     setVec3(program, "uSkyColor", glm::vec3(0.55f, 0.68f, 0.82f));
+
+    // ShaderToy-reference FBM weights
+    GLint loc = glGetUniformLocation(program, "uTerrainOpt");
+    if (loc >= 0) glUniform1fv(loc, 6, state.terrainOpt);
+    setInt(program, "uTerrainFbmLayers", state.terrainFbmLayers);
+}
+
+// -----------------------------------------------------------------------------
+// CPU port of ShaderToy reference terrain noise (for tree placement)
+// -----------------------------------------------------------------------------
+static inline float hash11(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(float));
+    uint32_t rng_state = bits;
+    rng_state = rng_state * 747796405u + 2891336453u;
+    uint32_t word = ((rng_state >> ((rng_state >> 28u) + 4u)) ^ rng_state) * 277803737u;
+    uint32_t h = (word >> 22u) ^ word;
+    return static_cast<float>(h) / 4294967296.0f;
+}
+
+static inline float hash12(glm::vec2 p) {
+    return glm::fract(16.0f * hash11(p.x) + 16.0f * hash11(p.y));
+}
+
+static inline float valueNoise2D(glm::vec2 inp) {
+    glm::vec2 i = glm::floor(inp);
+    glm::vec2 f = glm::fract(inp);
+    glm::vec2 u = f * f * (3.0f - 2.0f * f);
+    float a = hash12(glm::vec2(i.x, i.y));
+    float b = hash12(glm::vec2(i.x + 1.0f, i.y));
+    float c = hash12(glm::vec2(i.x, i.y + 1.0f));
+    float d = hash12(glm::vec2(i.x + 1.0f, i.y + 1.0f));
+    return glm::mix(glm::mix(a, b, u.x), glm::mix(c, d, u.x), u.y);
+}
+
+static inline float fbm2D(glm::vec2 p, int octaves, float persistence, float lacunarity) {
+    float sum = 0.0f;
+    float amp = 1.0f;
+    float ampSum = 0.0f;
+    int n = std::max(1, std::min(octaves, 8));
+    for (int i = 0; i < n; ++i) {
+        sum += amp * valueNoise2D(p);
+        ampSum += amp;
+        p *= lacunarity;
+        amp *= persistence;
+    }
+    return (ampSum > 0.0f) ? (sum / ampSum) : 0.0f;
+}
+
+static inline float getTerrainHeightCPU(glm::vec2 xz, int lod, const float terrainOpt[6]) {
+    float G = std::exp2(-1.75f);
+    float f = 0.015625f;
+    float a = 12.0f;
+    float t = 0.0f;
+    glm::mat2 rot(-0.439939f, 0.898027f, -0.898027f, -0.439939f); // columns
+    for (int i = 0; i < lod && i < 6; ++i) {
+        xz = rot * xz;
+        t += terrainOpt[i] * a * valueNoise2D(f * xz);
+        f *= 4.0f;
+        a *= G;
+    }
+    return t;
 }
 
 // -----------------------------------------------------------------------------
@@ -284,6 +359,77 @@ void renderTerrain(GLuint program, const Mesh& terrain, const AppState& state,
     glm::mat4 projection = camera.projection(aspect);
     setTerrainUniforms(program, state, camera, time, view, projection);
     terrain.draw();
+}
+
+void renderTrees(GLuint program, const Mesh& cube, const Mesh& sphere,
+                 const AppState& state, float time,
+                 const OrbitCamera& camera, float aspect) {
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glm::mat4 view = camera.view();
+    glm::mat4 projection = camera.projection(aspect);
+    setSceneUniforms(program, state, camera, time, view, projection);
+
+    float spacing = std::max(1.0f, state.treeSpacing);
+    float halfSize = state.terrainSize * 0.5f;
+    int minId = static_cast<int>(std::floor((-halfSize) / spacing)) - 1;
+    int maxId = static_cast<int>(std::ceil((halfSize) / spacing)) + 1;
+
+    for (int ix = minId; ix <= maxId; ++ix) {
+        for (int iz = minId; iz <= maxId; ++iz) {
+            glm::vec2 id(static_cast<float>(ix), static_cast<float>(iz));
+
+            // Forest mask based on FBM noise (same value-noise family as terrain).
+            float forestMask = fbm2D(id * state.treeNoiseScale, state.treeFbmLayers, 0.5f, 2.0f);
+            if (forestMask < state.treeDensity) continue;
+
+            // Skip a small clearing near center.
+            float lmid = glm::length(id);
+            if (lmid < 1.5f) continue;
+
+            float hsh = hash12(id);
+            glm::vec2 offset(hash11(hsh), hash11(hsh * 1.3f));
+            offset = offset * spacing * 0.8f - (spacing * 0.4f);
+
+            glm::vec2 treeXZ = (id * spacing) + (spacing * 0.5f) + offset;
+            if (std::abs(treeXZ.x) > halfSize - 0.5f || std::abs(treeXZ.y) > halfSize - 0.5f) continue;
+
+            float baseH = getTerrainHeightCPU(treeXZ * 3.0f, std::max(1, state.terrainFbmLayers), state.terrainOpt);
+            float terrainY = (baseH / 16.0f) * state.terrainHeight;
+
+            float waterH = state.waterLevel * state.terrainHeight;
+            if (terrainY < waterH + 0.05f) continue;
+
+            // Tree FBM variation (user-controlled).
+            float tNoise = fbm2D(treeXZ * 0.15f, state.treeFbmLayers, 0.55f, 2.1f);
+            float vary = 1.0f + state.treeFbmStrength * (tNoise - 0.5f) * 2.0f;
+
+            float trunkH = (0.9f + 0.7f * hsh) * state.treeScale * vary;
+            float trunkR = (0.06f + 0.025f * hsh) * state.treeScale;
+            float canopyR = (0.45f + 0.25f * hsh) * state.treeScale * (0.85f + 0.3f * vary);
+            float canopyH = (0.55f + 0.25f * hsh) * state.treeScale * (0.85f + 0.3f * vary);
+
+            // Trunk
+            glm::mat4 trunk = glm::translate(glm::mat4(1.0f),
+                                             glm::vec3(treeXZ.x, terrainY + trunkH * 0.5f, treeXZ.y));
+            trunk = glm::scale(trunk, glm::vec3(trunkR, trunkH * 0.5f, trunkR));
+            drawObject(program, cube, trunk, 7);
+
+            // Canopy: a few overlapping blobs to read as a tree.
+            glm::vec3 canopyBase(treeXZ.x, terrainY + trunkH + canopyH * 0.45f, treeXZ.y);
+            glm::mat4 c1 = glm::translate(glm::mat4(1.0f), canopyBase);
+            c1 = glm::scale(c1, glm::vec3(canopyR, canopyH, canopyR));
+            drawObject(program, sphere, c1, 8);
+
+            glm::mat4 c2 = glm::translate(glm::mat4(1.0f), canopyBase + glm::vec3(0.18f * canopyR, 0.25f * canopyH, -0.1f * canopyR));
+            c2 = glm::scale(c2, glm::vec3(canopyR * 0.75f, canopyH * 0.75f, canopyR * 0.75f));
+            drawObject(program, sphere, c2, 8);
+
+            glm::mat4 c3 = glm::translate(glm::mat4(1.0f), canopyBase + glm::vec3(-0.2f * canopyR, 0.15f * canopyH, 0.15f * canopyR));
+            c3 = glm::scale(c3, glm::vec3(canopyR * 0.7f, canopyH * 0.7f, canopyR * 0.7f));
+            drawObject(program, sphere, c3, 8);
+        }
+    }
 }
 
 void renderNoiseLab(GLuint program, GLuint screenVao, const AppState& state,
@@ -554,6 +700,10 @@ int main(int argc, char** argv) {
         } else if (state.demo == 1) {
             glUseProgram(terrainProgram);
             renderTerrain(terrainProgram, terrain, state, state.time, camera, aspect);
+            if (state.showTrees) {
+                glUseProgram(sceneProgram);
+                renderTrees(sceneProgram, cube, sphere, state, state.time, camera, aspect);
+            }
         } else if (state.demo == 2) {
             renderNoiseLab(screenProgram, screenVao, state, state.time, aspect);
         } else {
@@ -664,7 +814,7 @@ int main(int argc, char** argv) {
             state.demo = 0; camera.resetForDemo(0);
         }
         ImGui::SameLine();
-        if (ImGui::Button("2  Terrain", ImVec2(180, 0))) {
+        if (ImGui::Button("2  Landscape+Trees", ImVec2(180, 0))) {
             state.demo = 1; camera.resetForDemo(1);
         }
         if (ImGui::Button("3  Noise lab", ImVec2(180, 0))) {
@@ -700,9 +850,29 @@ int main(int argc, char** argv) {
             ImGui::Checkbox("Bump mapping", &state.bumpEnabled);
             ImGui::SliderFloat("Bump strength", &state.bumpStrength, 0.0f, 0.8f);
         } else if (state.demo == 1) {
-            ImGui::Text("Demo 2: fBm terrain");
-            ImGui::SliderFloat("Terrain height", &state.terrainHeight, 0.5f, 8.0f);
-            ImGui::SliderFloat("Water level", &state.waterLevel, 0.0f, 0.7f);
+            ImGui::Text("Demo 2: Landscape + Trees (ShaderToy ref)");
+            ImGui::SliderFloat("Terrain height", &state.terrainHeight, 0.5f, 12.0f);
+            ImGui::SliderFloat("Water level", &state.waterLevel, 0.0f, 0.9f);
+            ImGui::SliderInt("FBM layers", &state.terrainFbmLayers, 1, 6);
+
+            ImGui::Separator();
+            ImGui::Text("Terrain FBM weights (all layers)");
+            ImGui::SliderFloat("FBM 1", &state.terrainOpt[0], 0.0f, 2.0f);
+            ImGui::SliderFloat("FBM 2", &state.terrainOpt[1], 0.0f, 2.0f);
+            ImGui::SliderFloat("FBM 3", &state.terrainOpt[2], 0.0f, 2.0f);
+            ImGui::SliderFloat("FBM 4", &state.terrainOpt[3], 0.0f, 2.0f);
+            ImGui::SliderFloat("FBM 5", &state.terrainOpt[4], 0.0f, 2.0f);
+            ImGui::SliderFloat("FBM 6", &state.terrainOpt[5], 0.0f, 2.0f);
+
+            ImGui::Separator();
+            ImGui::Text("Trees (spawned from noise)");
+            ImGui::Checkbox("Show trees", &state.showTrees);
+            ImGui::SliderFloat("Tree density threshold", &state.treeDensity, 0.0f, 1.0f);
+            ImGui::SliderFloat("Tree spacing", &state.treeSpacing, 1.0f, 30.0f);
+            ImGui::SliderFloat("Tree scale", &state.treeScale, 0.2f, 3.0f);
+            ImGui::SliderFloat("Tree noise scale", &state.treeNoiseScale, 0.01f, 1.5f);
+            ImGui::SliderInt("Tree FBM layers", &state.treeFbmLayers, 1, 8);
+            ImGui::SliderFloat("Tree FBM strength", &state.treeFbmStrength, 0.0f, 2.0f);
         } else if (state.demo == 2) {
             ImGui::Text("Demo 3: noise laboratory");
             const char* labModes[] = {

@@ -59,7 +59,8 @@ resolution-independent function evaluated at each shading point. We implement
 Ken Perlin's image-synthesizer pipeline on the GPU: value, gradient (Perlin) and
 simplex noise in 2D and 3D, with both the original cubic fade and the improved
 quintic fade; fBm and turbulence; domain warping; marble, wood, cloud, stone
-and brick materials; a displaced fBm terrain; and noise-driven bump mapping with
+and brick materials; a ShaderToy-reference fBm landscape with six adjustable
+FBM weight sliders and noise-spawned trees; and noise-driven bump mapping with
 animation. An interactive C++/OpenGL viewer exposes four keyboard-selectable
 demos, and an automated experiment harness renders controlled parameter sweeps
 into an offscreen framebuffer, measures GPU time with OpenGL timer queries,
@@ -99,8 +100,9 @@ studies it quantitatively. The contributions are:
   \item a shared GLSL noise library with value, gradient and simplex noise in
         2D and 3D, cubic and quintic fade, fBm, turbulence, domain warping and
         finite-difference gradients;
-  \item five materials (marble, wood, clouds, stone, brick) and a displaced,
-        shaded fBm terrain;
+  \item five materials (marble, wood, clouds, stone, brick) and a displaced
+        ShaderToy-reference fBm landscape with six per-layer FBM weight sliders
+        and noise-spawned trees;
   \item noise-driven bump mapping with animation and a perturbed-normal debug
         view;
   \item a four-demo interactive viewer with keyboard switching;
@@ -199,7 +201,7 @@ The interactive viewer supports four demos selected with the number keys:
 Key & Demo \\
 \midrule
 \texttt{1} & gallery: marble, wood, clouds, brick wall; stone cube \\
-\texttt{2} & fBm terrain with water, height/slope colouring and fog \\
+\texttt{2} & landscape+trees: ShaderToy-reference fBm terrain, 6 FBM weight sliders, noise-spawned trees \\
 \texttt{3} & noise laboratory: raw noise, fBm, turbulence, warping, gradients \\
 \texttt{4} & bump-mapping/animation showcase with normal debug view \\
 \bottomrule
@@ -289,20 +291,39 @@ subtle blue sky fill, and an approximate sRGB output transform.
         inspection and for the ground plane.
 \end{itemize}
 
-\subsection{Terrain}
+\subsection{Terrain and noise-spawned trees}
 
-The terrain vertex shader displaces a regular grid by
+The terrain demo uses a ShaderToy-reference fBm height field with six
+per-layer weights $w_i$ (exposed as UI sliders). Each layer rotates the sample
+domain, evaluates 2D value noise, and accumulates a weighted contribution:
 \begin{equation}
-  h(x,z)=H\left(\tfrac12+0.85\,F_N(fx,fz)\right),
+  h(x,z)=\sum_{i=0}^{N-1} w_i\, a_i\, \mathrm{noise}(f_i\, R^i \mathbf{p}),
+  \qquad \mathbf{p}=s(x,z),\; N\le 6,
   \label{eq:terrain}
 \end{equation}
-blended with a ridged term $1-|F_N(1.7f(x,z))|$ for mountain-like structure.
-Normals are computed from central differences of the same height function;
-because the height is evaluated in the vertex shader, the mesh can be animated
-by shifting the noise input. The fragment shader colours by height and slope
-with water, sand, grass, dry grass, rock and snow bands, adds animated ripples
-and stronger specular highlights below the water level, and applies
-distance-based atmospheric fog. \Cref{fig:demos}(b) shows a typical frame.
+with $f_{i+1}=4f_i$, $a_{i+1}=a_i\,2^{-1.75}$, and a fixed $2\times2$ rotation
+$R$. The result is normalised and scaled by the terrain-height control. Normals
+are computed by central differences at a fixed grid step:
+\begin{lstlisting}
+float e = max(uTerrainSize / 512.0, 0.001);
+float hL = terrainHeight(pos.xz - vec2(e, 0.0));
+float hR = terrainHeight(pos.xz + vec2(e, 0.0));
+float hD = terrainHeight(pos.xz - vec2(0.0, e));
+float hU = terrainHeight(pos.xz + vec2(0.0, e));
+vec3 n = normalize(vec3(hL - hR, 2.0 * e, hD - hU));
+\end{lstlisting}
+The fragment shader colours the terrain by height and slope: water, sand,
+grass, dry grass, rock and snow (with the snow line placed near the highest
+peaks). A small animated fBm ripple perturbs the normal below the water level
+and increases specularity.
+
+Trees are placed on a CPU grid using the same noise functions as the terrain.
+A value-noise/fBm forest mask decides whether a cell contains a tree, jittered
+positions prevent regularity, and the tree base height is sampled from the same
+FBM terrain function used by the vertex shader. UI controls expose tree spacing,
+density, scale, noise scale, FBM layers and FBM strength so the tree
+distribution and variation can be edited. Simple trunk/leaf meshes are drawn
+with the scene shader so tree placement follows the selected FBM weights.
 
 \subsection{Bump mapping and animation}
 
@@ -402,7 +423,7 @@ shaders that are exercised by the experiments.
   \begin{minipage}[t]{0.48\linewidth}
     \centering
     \includegraphics[width=\linewidth]{demo2.png}\\
-    {\small (b) Demo 2: fBm terrain}
+    {\small (b) Demo 2: landscape + noise-spawned trees}
   \end{minipage}\\[4pt]
   \begin{minipage}[t]{0.48\linewidth}
     \centering
